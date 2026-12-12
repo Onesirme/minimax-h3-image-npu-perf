@@ -73,19 +73,20 @@ class WaveTests(unittest.TestCase):
                 events.append("wait")
                 z.mul_(2)
             return NS(wait=wait)
-        x = torch.arange(39).view(13, 3)
+        x = torch.arange(5397, dtype=torch.float32).view(1799, 3)
+        w = torch.arange(15, dtype=x.dtype).view(5, 3)
         for chunks in (2, 3, 4):
             events.clear()
-            y = project_chunks(x, lambda rows: rows+3, reduce, chunks)
-            self.assertTrue(torch.equal(y, (x+3)*2))
+            y = project_chunks(x, w, reduce, chunks)
+            self.assertTrue(torch.equal(y, (x @ w.t())*2))
             self.assertEqual(events, ["launch"]*chunks + ["wait"]*chunks)
 
     def test_failure_drains_inflight(self):
         finished = []
         def send(z):
-            if z[0] == 3:
+            if z[0, 0] == 256:
                 raise ValueError("send failed")
             return NS(wait=lambda: finished.append(True))
         with self.assertRaises(ValueError):
-            project_chunks(torch.arange(6), lambda x:x, send, 2)
+            project_chunks(torch.arange(500.).view(-1, 1), torch.ones(1, 1), send, 2)
         self.assertEqual(finished, [True])

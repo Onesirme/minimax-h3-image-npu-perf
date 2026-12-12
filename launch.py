@@ -73,15 +73,18 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_PREFETCH"):
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_PREFETCH", "H3_CHAIN"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
-        wave = int(os.getenv("H3_WAVE", "2" if n == 2 else "1"))
+        wave = int(os.getenv("H3_WAVE", "1"))
         wait = int(os.getenv("H3_WAIT_MS", "35"))
-        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
-        if chunks not in (1, 2, 3, 4) or (chunks > 1 and wave != 2):
-            p.error("H3_REDUCE_CHUNKS must be 1..4, and chunking requires H3_WAVE=2")
+        can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
+        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
+        if chunks not in (1, 2, 3, 4) or (chunks > 1 and not can_chunk):
+            p.error("H3_REDUCE_CHUNKS must be 1..4, and chunking requires TP2 and H3_NZ=1")
+        os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
+        os.environ["H3_CHAIN"] = os.getenv("H3_CHAIN", "1") if can_chunk else "0"
         if wave not in (1, 2) or (wave == 2 and n != 2) or not 0 <= wait <= 500:
             p.error("H3_WAVE=2 needs TP2, H3_WAVE must be 1 or 2 and H3_WAIT_MS in [0,500]")
         os.environ["H3_WAVE"] = str(wave)

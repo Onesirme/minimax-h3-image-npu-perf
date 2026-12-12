@@ -1,5 +1,6 @@
 """TP2 transport optimizations for the Ascend MiniMax-H3-Image pipeline."""
 from functools import wraps
+import os
 
 import torch
 
@@ -57,6 +58,14 @@ def staged_views(packed, device):
 def ensure_layout(self):
     if not getattr(self, "_h3_nz_ready", False):
         import torch_npu
+        from tp_overlap import enable_overlap
+        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
+        if chunks > 1:
+            enable_overlap(self, chunks)
+        if os.getenv("H3_CHAIN") == "1":
+            from block_chain import install_chain
+            from vllm_omni.diffusion.layers import indexed_modulation
+            install_chain(self.transformer, indexed_modulation)
         count = 0
         for block in self.transformer.blocks:
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):

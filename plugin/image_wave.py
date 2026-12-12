@@ -86,10 +86,6 @@ def encode(pipeline, parsed, image, text):
 
 def denoise_pair(pipeline, parsed, image):
     from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
-    from tp_overlap import enable_overlap
-    chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
-    if chunks > 1:
-        enable_overlap(pipeline, chunks)
     device = pipeline.device
     texts = text_pair(pipeline, parsed, image)
     branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
@@ -100,7 +96,6 @@ def denoise_pair(pipeline, parsed, image):
     steps = parsed[0]["steps"]
     marker = _layout.set(documents(branches, device))
     try:
-        pipeline._h3_wave_active = True
         with pipeline._resident_dit_layers_on_device(), pipeline.progress_bar(total=steps) as bar:
             if os.environ.get("H3_NZ") == "1":
                 ensure_layout(pipeline)
@@ -117,7 +112,6 @@ def denoise_pair(pipeline, parsed, image):
                     image._euler_target_step(target, update, 0, delta[step])
                 bar.update()
     finally:
-        pipeline._h3_wave_active = False
         _layout.reset(marker)
     return rows
 

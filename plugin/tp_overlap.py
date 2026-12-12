@@ -5,20 +5,19 @@ import torch
 import torch.distributed as dist
 
 
-def project_chunks(x, project, reduce_async, chunks):
-    # Each collective owns a different output tensor. HCCL waits on its
-    # producing stream, while that stream queues the following projection.
-    buffers = []
+def project_chunks(x, weight, reduce_async, chunks):
+    # Keep the output alive until HCCL finishes all disjoint row ranges.
+    size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
+    out = x.new_empty((len(x), weight.shape[0]))
     pending = []
     try:
-        for rows in x.chunk(chunks, dim=0):
-            local = project(rows)
-            buffers.append(local)
+        for rows, local in zip(x.split(size), out.split(size)):
+            torch.mm(rows, weight.t(), out=local)
             pending.append(reduce_async(local))
     finally:
         for work in pending:
             work.wait()
-    return torch.cat(buffers, dim=0)
+    return out
 
 
 def enable_overlap(pipeline, chunks):
@@ -36,8 +35,9 @@ def enable_overlap(pipeline, chunks):
 
         @wraps(native)
         def run(x):
-            if (not getattr(pipeline, "_h3_wave_active", False)
-                    or x.ndim != 2 or x.shape[0] < 4096 or x.dtype != torch.bfloat16
+            if (torch.is_grad_enabled() or x.device.type != "npu"
+                    or x.ndim != 2 or x.shape[0] < 16384 or x.dtype != torch.bfloat16
+                    or layer.weight.dtype != x.dtype or not x.is_contiguous()
                     or layer.bias is not None or not layer.input_is_parallel
                     or not layer.reduce_results or layer.tp_size != 2
                     or not isinstance(layer.quant_method, UnquantizedLinearMethod)):
@@ -45,7 +45,7 @@ def enable_overlap(pipeline, chunks):
             if not getattr(pipeline, "_h3_chunk_seen", False):
                 print(f"[H3] async TP2 all_reduce chunks={chunks} rows={x.shape[0]}", flush=True)
                 pipeline._h3_chunk_seen = True
-            y = project_chunks(x, lambda z: layer.quant_method.apply(layer, z, None),
+            y = project_chunks(x, layer.weight,
                                lambda z: dist.all_reduce(z, group=group, async_op=True), chunks)
             return (y, None) if layer.return_bias else y
 

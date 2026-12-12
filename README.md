@@ -8,7 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**实验分支 `v0.5`** 基于 `v0.4`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。参见 [10 层双缓冲对照](experiments/prefetch/README.md)和 [v0.4 并发与通信实验](experiments/README.md)。平台并发度和正式成绩未确认。
+**实验分支 `v0.6`** 基于 `v0.5`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单请求与双请求实测](experiments/v06/README.md)包含投影分块、跨层融合和关闭合批的对照。另见 [10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。平台并发度和正式成绩未确认。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -41,6 +41,14 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
 
+### v0.6 双 die 投影与跨层融合
+
+DiT 的注意力输出和 MLP 下投影使用 TP2。长序列的矩阵乘按行切分，分块起点对齐 256 行，末块覆盖余下的全部 token。每块直接写进最终输出的独立行区间，立即发起异步 HCCL AllReduce。下一块计算可以和上一块通信重叠。等全部归约完成后直接返回，省去拼接。仅用于 NPU 推理中连续、至少 16384 行、无偏置的未量化 BF16 分片。其余沿用框架路径。
+
+在 50 层主干中，将每层 MLP 结束处的残差更新交给下一层的首个 RMSNorm 和 AdaLN 一起执行。使用镜像自带的 `indexed_gate_rms_norm_scale_shift`，在原位置将残差舍入至 BF16，再以 FP32 归一化。第一层单独做入口归一化，最后一层单独更新残差。每步合并 49 处，6 步共 294 处。带有 ControlNet 输入时回到原生层调用。各层仍按依赖顺序执行。
+
+默认使用 `H3_WAVE=1` 逐张处理请求，保留双 die 切分和前 10 层权重预取。两条公开请求同时到达时，首图用时 15.62 秒，双图 31.10 秒。改用 `H3_WAVE=2` 合批后，首图 30.75 秒，双图 30.88 秒。两种调度的像素结果不同。对照时可设置 `H3_REDUCE_CHUNKS=1 H3_CHAIN=0` 关闭两项计算与通信优化。
+
 ### v0.5 前 10 层权重预取
 
 默认 TP2 下 `H3_PREFETCH=1`。把文本编码器前 10 层的权重分片留在锁页主机内存，每个 rank 在文本前向期间申请两个可复用的 NPU 缓冲区。层号从 0 开始，偶数层用 A，奇数层用 B。第 0 层先传到 A，在计算流读取 A 的同时独立拷贝流将第 1 层搬到 B。随后交替使用两个位置直到第 9 层。每层的输出仍是下一层的输入，所有计算保持原顺序。
@@ -50,7 +58,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 设置 `H3_PREFETCH=0` 关闭预取。未启用打包、锁页失败、不同层的数据类型不一致或主机层数少于 2 时沿用逐层传输。以下为复测命令。
 
 ```bash
-H3_HOST_LAYERS=10 H3_WAVE=2 H3_PREFETCH=1 H3_REDUCE_CHUNKS=1 \
+H3_HOST_LAYERS=10 H3_WAVE=2 H3_PREFETCH=1 H3_REDUCE_CHUNKS=1 H3_CHAIN=0 \
   bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image
 ```
 
@@ -60,28 +68,29 @@ H3_HOST_LAYERS=10 H3_WAVE=2 H3_PREFETCH=1 H3_REDUCE_CHUNKS=1 \
 
 | 变量 | 范围及作用 |
 | --- | --- |
-| `H3_WAVE` | TP2 默认 2，启用请求级合批。设为 1 恢复 v0.3 的串行调度。其他并行度仅支持 1。 |
+| `H3_WAVE` | 默认 1，逐张处理。TP2 下可设为 2，启用请求级合批。 |
 | `H3_WAIT_MS` | 双请求模式下的调度等待上限，默认 35 毫秒，可取 0 到 500，0 关闭主动等待。 |
 | `H3_PAIR_TEXT` | 默认 1，两条纯文本请求右侧补齐，按批维做因果注意力，裁掉补齐位置。每个卸载层的原始 BF16 权重在同批内只搬一次。设为 0 逐条编码。 |
-| `H3_REDUCE_CHUNKS` | 默认 1，使用原生 TP 通信。双请求模式下可选 2、3 或 4，沿 token 维分块，尝试重叠当前块的 HCCL AllReduce 与下一块的矩阵乘。 |
+| `H3_REDUCE_CHUNKS` | TP2 且 NZ 开启时默认 4，单图和双图均使用。可选 2、3、4，设为 1 使用原生通信。 |
+| `H3_CHAIN` | TP2 且 NZ 开启时默认 1，设为 0 禁用跨层融合。 |
 
 双图时复用上游的 MiniMax H3 打包工具，单步一起执行两张图的稠密投影、MLP 和 TP 通信。文本细化器和主干注意力在每条请求的边界拆开 Q、K、V，分别传入真实长度与填充边界，再按原顺序拼回。两个请求各执行完整 6 步，独立 VAE 解码，每条返回一个 DiffusionOutput。没有跨请求复用噪声、嵌入或去噪结果。
 
-分块通信仅用于双图 DiT 输出投影与 MLP 下投影，使用原有 BF16 无偏置线性层和原 TP 组。各块在独立存储上归约，等待所有工作完成后再拼接，未更改编码器 FP32 归约。分块增加归约次数和拼接开销。改变批形状或后端可能改变浮点结果，需单独核验 CLIPScore。单图可用下列设置对照。
+改变批形状或后端可能改变浮点结果，需单独核验 CLIPScore。单图可用下列设置对照。
 
 ```bash
-H3_WAVE=1 H3_PREFETCH=0 H3_REDUCE_CHUNKS=1 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+H3_WAVE=1 H3_PREFETCH=0 H3_REDUCE_CHUNKS=1 H3_CHAIN=0 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 ```
 
 ### A3 稠密计算实验
 
 以下选项只在 TP2 默认开启。各 rank 使用同一份环境配置。
 
-- `H3_NZ=1` 在首次去噪前将每个 DiT 块的 QKV、注意力输出和两个 MLP 投影权重转为 FRACTAL_NZ 布局。只改变 BF16 存储排列，沿用原生投影和通信。设为 0 保留镜像布局。
+- `H3_NZ=1` 在首次去噪前将每个 DiT 块的 QKV、注意力输出和两个 MLP 投影权重转为 FRACTAL_NZ 布局。设为 0 保留镜像布局并关闭 v0.6 分块与跨层融合。
 - `H3_HOST_LAYERS=10` 减少每次文本编码时的主机传输。每个 rank 的十层打包参数约 4.54 GiB。`H3_PIN=1` 优先将其分配在锁页内存，随后在计算流上发起非阻塞拷贝，原始 CPU 参数保持存活。锁页分配失败时使用普通主机内存。显存紧张时可将主机层数调回 20。
 - `H3_LASER=1` 在未指定 `MINDIE_SD_FA_TYPE` 时选择镜像支持的 `ascend_laser_attention`。使用完整稠密注意力。上游将 Q、K、V 按 256 缩放以避免 FP16 中间值溢出，并相应调整注意力系数及输出。该路径和默认变长注意力存在数值差异。对照实验请先取消外部的 `MINDIE_SD_FA_TYPE`，再设 `H3_LASER=0`。
 
-还原上一版双 die 配置可执行
+还原 v0.2 双 die 配置可执行
 
 ```bash
 env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_PREFETCH=0 H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
@@ -183,7 +192,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
 | `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
-| `experiments/` | v0.4 和 v0.5 公开样例实验、复现命令及测试状态 |
+| `experiments/` | v0.4 至 v0.6 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 
