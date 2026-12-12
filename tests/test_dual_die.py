@@ -17,7 +17,7 @@ from torch import nn
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin"))
 import h3_a3
-from dual_die import pack_host, staged_views, tp2_tiles
+from dual_die import decode_batch, pack_host, staged_views, tp2_tiles
 
 SOURCE = Path(os.getenv("OMNI_SOURCE", ROOT.parent / "vllm-omni"))
 VAE = SOURCE / "vllm_omni/diffusion/models/minimax_h3/image_vae.py"
@@ -79,6 +79,12 @@ def exercise(rank, url):
         with torch.inference_mode():
             out = tp2_tiles(vae, 3)(list(range(13)), _decode_tile, dist.group.WORLD)
             assert [t.flatten()[0].item() for t in out] == list(range(13))
+            def _decode_tile(x):
+                return x * 3 + rank
+            for n in (3, 64, 65, 66, 441):
+                inputs = list(torch.arange(n).view(n, 1, 1, 1, 1).split(1))
+                out = tp2_tiles(vae, 32, 8)(inputs, _decode_tile, dist.group.WORLD)
+                assert [t.item() for t in out] == [i * 3 + i % 2 for i in range(n)]
         if os.getenv("H3_TEST_4K") == "1":
             check_full_grid(vae)
     finally:
@@ -86,6 +92,24 @@ def exercise(rank, url):
 
 
 class DualDie(unittest.TestCase):
+    def test_decoder_batches(self):
+        seen = []
+
+        def decode(x):
+            seen.append(x.shape[0])
+            return x.square()
+
+        tiles = list(torch.randn(19, 2, 1, 4, 4).split(1))
+        out = decode_batch(tiles, decode, 8)
+        self.assertEqual(seen, [8, 8, 3])
+        self.assertTrue(torch.equal(torch.cat(out), torch.cat(tiles).square()))
+        seen.clear()
+        more = tiles[:2] + [tiles[2][..., :2]]
+        out = decode_batch(more, decode, 8)
+        self.assertEqual(seen, [1, 1, 1])
+        self.assertTrue(all(torch.equal(x.square(), y) for x, y in zip(more, out)))
+        self.assertEqual(decode_batch([], decode, 8), [])
+
     @unittest.skipUnless(VAE.exists() and dist.is_gloo_available(), "requires Gloo and pinned Omni source")
     def test_gloo(self):
         if sys.platform == "win32":

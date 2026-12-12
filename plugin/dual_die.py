@@ -47,7 +47,25 @@ def staged_views(packed, device):
     return {name: resident[start:end].view(shape) for name, start, end, shape in layout}
 
 
-def tp2_tiles(vae, chunk):
+def decode_batch(tiles, fn, batch):
+    """Stack independent single-image tiles only along the decoder batch axis."""
+    outputs = []
+    for start in range(0, len(tiles), batch):
+        part = tiles[start:start + batch]
+        first = part[0]
+        if (len(part) == 1 or first.ndim != 5 or first.shape[0] != 1
+                or any(t.shape != first.shape or t.device != first.device or t.dtype != first.dtype
+                       for t in part[1:])):
+            outputs.extend(fn(tile) for tile in part)
+            continue
+        decoded = fn(torch.cat(part, dim=0))
+        if decoded.shape[0] != len(part):
+            raise ValueError("VAE decoder changed tile batch size")
+        outputs.extend(decoded.split(1, dim=0))
+    return outputs
+
+
+def tp2_tiles(vae, chunk, batch=1):
     """Overlap one TP2 gather with the next chunk of native tile decodes."""
     native = vae._run_tiles
 
@@ -77,7 +95,8 @@ def tp2_tiles(vae, chunk):
             for base in range(0, total, 2 * chunk):
                 valid = min(total - base, 2 * chunk)
                 count = (valid + 1) // 2
-                local = [fn(tiles[i]) for i in range(base + rank, base + valid, 2)]
+                mine = tiles[base + rank:base + valid:2]
+                local = decode_batch(mine, fn, batch) if batch > 1 else [fn(tile) for tile in mine]
                 # A one-tile final chunk has no local tile on rank 1.
                 if template is None:
                     template = local[0]

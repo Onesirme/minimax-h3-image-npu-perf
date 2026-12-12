@@ -70,6 +70,9 @@ def main():
         chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
         if not 0 <= chunk <= 256:
             p.error("H3_TILE_CHUNK must be in [0,256]")
+        batch = int(os.getenv("H3_TILE_BATCH", "8"))
+        if not 1 <= batch <= 32:
+            p.error("H3_TILE_BATCH must be in [1,32]")
         if os.getenv("H3_PACK", "1") not in ("0", "1"):
             p.error("H3_PACK must be 0 or 1")
         parallel = profile(n, layers)
@@ -77,6 +80,7 @@ def main():
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
+    os.environ["H3_TILE_BATCH"] = str(min(batch, chunk) if n == 2 and chunk else 1)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
     if os.getenv("VLLM_PLUGINS") is not None:
         os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (os.environ["VLLM_PLUGINS"], "h3_a3")))

@@ -26,6 +26,7 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_RECIPE_PORT"], "1")
                     self.assertEqual(os.environ["H3_HOST_LAYERS"], "20" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_TILE_CHUNK"], "32" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_TILE_BATCH"], "8" if devices >= 2 else "1")
                     self.assertEqual(command[command.index("--num-gpus")+1], str(min(devices, 2)))
                     self.assertTrue(Path(os.environ["PYTHONPATH"], "h3_a3.py").exists())
                     self.assertFalse(any("quantization" in opt for opt in command))
@@ -39,7 +40,8 @@ class Launcher(unittest.TestCase):
                 launch.main()
                 self.assertEqual(os.environ["H3_TILE_CHUNK"], expected)
                 self.assertIn("--num-gpus " + env.get("H3_DEVICES", "2"), log.call_args.args[0])
-        for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"}):
+        for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"},
+                    {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exc:
                 launch.main()

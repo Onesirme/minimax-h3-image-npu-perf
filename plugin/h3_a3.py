@@ -136,9 +136,10 @@ def register():
     chunk = int(os.getenv("H3_TILE_CHUNK", "0"))
     if chunk > 0 and not getattr(image_vae, "_h3_gather", False):
         if all(hasattr(image_vae, k) for k in ("_run_tiles", "_group_world", "dist")):
-            image_vae._run_tiles = tp2_tiles(image_vae, chunk)
+            batch = int(os.getenv("H3_TILE_BATCH", "1"))
+            image_vae._run_tiles = tp2_tiles(image_vae, chunk, batch)
             image_vae._h3_gather = True
-            print(f"[H3] TP2 async VAE gather, {chunk} tiles/rank", flush=True)
+            print(f"[H3] TP2 async VAE gather, {chunk} tiles/rank, decode batch {batch}", flush=True)
     if os.getenv("H3_ROWS", "1") == "1" and not getattr(image_vae, "_h3_rows", False):
         if hasattr(image_vae, "_assemble_tiles") and hasattr(image_vae, "_blend"):
             image_vae._assemble_tiles = row_assembler(image_vae._assemble_tiles, image_vae._blend)
