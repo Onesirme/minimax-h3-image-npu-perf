@@ -1,0 +1,92 @@
+"""Offline launcher for the AtomGit A3 image. No driver reconfiguration."""
+import argparse
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT = "/home/model_weights/MiniMax-H3-Image"
+
+
+def visible_count():
+    import torch
+    import torch_npu  # noqa: F401 - registers torch.npu
+    count = torch.npu.device_count()
+    # Never expand a scheduler's device mask.
+    for key in ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"):
+        mask = os.environ.get(key, "").strip()
+        if mask and all(x.strip().isdigit() for x in mask.split(",")):
+            count = min(count, len(set(mask.split(","))))
+    return count
+
+
+def profile(n, host_layers):
+    if n not in (1, 2, 4, 8):
+        raise ValueError("expected 1, 2, 4 or 8 logical devices")
+    if not 0 <= host_layers <= 50 or (n != 2 and host_layers):
+        raise ValueError("H3_HOST_LAYERS requires TP2 and a value in [0,50]")
+    opts = ["--num-gpus", str(n), "--tensor-parallel-size", str(n),
+            "--usp", "1", "--text-encoder-tp-size", str(n)]
+    if n == 1:
+        # Official fallback. It needs a large host memory allocation.
+        opts += ["--diffusion-offload-config",
+                 '{"mode":"layer","components":["dit","text_encoder"]}']
+    return opts
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model-dir", type=Path, default=os.getenv("MODEL_PATH") or DEFAULT)
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=os.getenv("PORT") or None)
+    p.add_argument("--devices", type=int, choices=(1, 2, 4, 8), default=os.getenv("H3_DEVICES"))
+    p.add_argument("--dry-run", action="store_true", help="print command without touching NPU or weights")
+    args = p.parse_args()
+    os.environ["H3_RECIPE_PORT"] = "1" if args.port is None and args.host == "0.0.0.0" else "0"
+    if args.port is None:
+        args.port = 8000
+    if not 1 <= args.port <= 65535:
+        p.error("invalid port")
+    available = (args.devices or 2) if args.dry_run else visible_count()
+    if not available:
+        p.error("no NPU available to torch.npu")
+    n = args.devices or max(i for i in (1, 2, 4, 8) if i <= available)
+    if n > available:
+        p.error(f"{n} requested but only {available} devices are visible")
+    model = args.model_dir.absolute()
+    if not args.dry_run:
+        if not (model / "model_index.json").is_file():
+            p.error(f"missing {model / 'model_index.json'}")
+        index = json.loads((model / "model_index.json").read_text(encoding="utf-8"))
+        if index.get("_class_name") != "MiniMaxH3ImagePipeline":
+            p.error(f"expected a MiniMaxH3ImagePipeline checkpoint at {model}")
+        if not (model / "text_encoder").is_dir():
+            print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
+    try:
+        layers = int(os.getenv("H3_HOST_LAYERS", "20" if n == 2 else "0"))
+        parallel = profile(n, layers)
+    except ValueError as error:
+        p.error(str(error))
+    os.environ["H3_HOST_LAYERS"] = str(layers)
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
+    if os.getenv("VLLM_PLUGINS") is not None:
+        os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (os.environ["VLLM_PLUGINS"], "h3_a3")))
+    names = list(dict.fromkeys((str(model), "MiniMax-H3-Image", "MiniMaxAI/MiniMax-H3-Image")))
+    cmd = [sys.executable, str(ROOT / "serve.py"), "serve", str(model), "--omni",
+           "--served-model-name", *names, "--host", args.host, "--port", str(args.port),
+           "--enforce-eager", "--disable-multithread-weight-load",
+           "--init-timeout", "3600", "--stage-init-timeout", "3600", *parallel]
+    print(f"[H3] logical devices={n}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}",
+          flush=True)
+    if n == 1:
+        print("[H3] single-device DLO needs host RAM for both components (~124 GiB plus overhead)",
+              file=sys.stderr)
+    print(shlex.join(cmd), flush=True)
+    if not args.dry_run:
+        os.execv(sys.executable, cmd)
+
+
+if __name__ == "__main__":
+    main()

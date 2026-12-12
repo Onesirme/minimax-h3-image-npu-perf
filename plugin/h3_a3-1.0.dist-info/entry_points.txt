@@ -1,0 +1,2 @@
+[vllm_omni.general_plugins]
+h3_a3 = h3_a3:register

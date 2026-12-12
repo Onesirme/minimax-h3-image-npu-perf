@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: h3-a3
+Version: 1.0
+Summary: Local vLLM-Omni plugin for MiniMax-H3-Image on Ascend

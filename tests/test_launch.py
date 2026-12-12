@@ -1,0 +1,51 @@
+"""Exercise launcher argument handling and exec boundary without NPU allocation."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import launch
+
+
+class Launcher(unittest.TestCase):
+    def test_command(self):
+        with tempfile.TemporaryDirectory(prefix="model with spaces ") as name:
+            (Path(name) / "model_index.json").write_text('{"_class_name":"MiniMaxH3ImagePipeline"}')
+            (Path(name) / "text_encoder").mkdir()
+            for devices in (1, 2, 4, 8):
+                with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=devices), \
+                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run:
+                    launch.main()
+                    command = run.call_args.args[1]
+                    self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
+                    self.assertEqual(command[command.index("--port")+1], "8000")
+                    self.assertEqual(os.environ["H3_RECIPE_PORT"], "1")
+                    self.assertEqual(os.environ["H3_HOST_LAYERS"], "20" if devices == 2 else "0")
+                    self.assertEqual(command[command.index("--num-gpus")+1], str(devices))
+                    self.assertTrue(Path(os.environ["PYTHONPATH"], "h3_a3.py").exists())
+                    self.assertFalse(any("quantization" in opt for opt in command))
+
+    def test_quota(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=2), \
+                patch.object(sys, "argv", ["launch.py", "--devices", "4"]), patch.object(os, "execv") as run:
+            with self.assertRaises(SystemExit) as exc:
+                launch.main()
+            self.assertEqual(exc.exception.code, 2)
+            run.assert_not_called()
+
+    def test_explicit_port(self):
+        with patch.dict(os.environ, {"PORT": "1234"}, clear=True), \
+                patch.object(sys, "argv", ["launch.py", "--dry-run", "--port=9000"]), \
+                patch.object(os, "execv") as run, patch("builtins.print") as log:
+            launch.main()
+            self.assertIn("--port 9000", log.call_args.args[0])
+            self.assertEqual(os.environ["H3_RECIPE_PORT"], "0")
+            run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
