@@ -1,0 +1,162 @@
+"""Two independent T2I requests share only dense projections and TP collectives."""
+from contextvars import ContextVar
+from functools import wraps
+import os
+
+import torch
+
+from dual_die import ensure_layout
+
+_layout = ContextVar("h3_wave_layout", default=None)
+
+
+def isolated_attention(native):
+    """Never ask the single-document NPU prefix kernel to mask another image."""
+    @wraps(native)
+    def split(self, q, k, v, **kw):
+        if kw.get("num_requests", 1) == 1:
+            return native(self, q, k, v, **kw)
+        plans = _layout.get()
+        if plans is None or q.shape[0] not in plans or not q.shape == k.shape == v.shape:
+            raise ValueError("no matching TP2 document plan")
+        parts = []
+        for start, end, used, cu in plans[q.shape[0]]:
+            parts.append(native(self, q[start:end], k[start:end], v[start:end],
+                                packed_total=end-start, cu_seqlens=cu, max_seqlen=used))
+        return torch.cat(parts, dim=0)
+    return split
+
+
+def documents(branches, device):
+    plans = {}
+    for text in (True, False):
+        spans = []
+        offset = 0
+        for b in branches:
+            total = b.text_len if text else b.seq_len
+            used = b.text_len if text else b.used_len
+            bounds = [0, used] if total == used else [0, used, total]
+            spans.append((offset, offset + total, used,
+                          torch.tensor(bounds, device=device, dtype=torch.int32)))
+            offset += total
+        plans[offset] = spans
+    return plans
+
+
+def text_pair(pipeline, parsed, image):
+    """One host->device copy per layer; attention remains causal per batch row."""
+    encoder = pipeline.text_encoder
+    if (os.getenv("H3_PAIR_TEXT", "1") == "0" or pipeline.text_encoder_tp_size != 2
+            or getattr(pipeline, "_model_cpu_offload_modules", None)
+            or pipeline._uses_manual_component_offload(encoder)):
+        return [pipeline._encode_text(p["prompt"], []) for p in parsed]
+    presentations = [image.minimax_h3_image_presentation(
+        pipeline.tokenizer, prompt=p["prompt"], image_token_counts=[]) for p in parsed]
+    ids = torch.nn.utils.rnn.pad_sequence([x[0] for x in presentations], batch_first=True)
+    if any((ids == tok).any().item() for tok in (encoder.image_token_id, encoder.video_token_id)):
+        return [pipeline._encode_text(p["prompt"], []) for p in parsed]
+    encoder.load_to_device()
+    model = encoder.text_model
+    ids = ids.to(pipeline.device, torch.long)
+    # The three position axes coincide for text. Only right padding is added,
+    # so no original token can attend to it. Both rows use all encoder layers.
+    pos = torch.arange(ids.shape[1], device=ids.device).view(1, 1, -1).expand(3, 2, -1)
+    states = model(model.embed_tokens(ids), pos).to(torch.bfloat16)
+    states = image._broadcast_tensor(states, dtype=torch.bfloat16, device=pipeline.device)
+    print(f"[H3] shared encoder batch={tuple(ids.shape)}", flush=True)
+    return [(states[i, :length], tags) for i, (_, tags, length) in enumerate(presentations)]
+
+
+def encode(pipeline, parsed, image, text):
+    w, h = parsed["canvas"]
+    h, w = h // 16, w // 16
+    rng = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
+    noise = pipeline._noise_rows(rng, h, w)
+    hidden, tags = text
+    length = hidden.shape[0]
+    packed = image.minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=length, latent_t=1, latent_h=h, latent_w=w, audio_t=0, ref_blocks=[],
+        seq_len=image._image_packed_seq_len(length + h*w//4))
+    tokens = packed["token_tags"].clone()
+    tokens[packed["text_pos"].view(-1)] = tags
+    branch = image.MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden,
+                                         token_tags=tokens, device=pipeline.device)
+    return branch, noise.to(device=pipeline.device, dtype=torch.float32)
+
+
+def denoise_pair(pipeline, parsed, image):
+    from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
+    from tp_overlap import enable_overlap
+    chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
+    if chunks > 1:
+        enable_overlap(pipeline, chunks)
+    device = pipeline.device
+    texts = text_pair(pipeline, parsed, image)
+    branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
+    sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)
+    grid = torch.tensor(sigmas, device=device, dtype=torch.float32)
+    delta = grid[:-1] - grid[1:]
+    audio = torch.empty((0, image.MINIMAX_H3_AUDIO_ROW_WIDTH), device=device, dtype=torch.float32)
+    steps = parsed[0]["steps"]
+    marker = _layout.set(documents(branches, device))
+    try:
+        pipeline._h3_wave_active = True
+        with pipeline._resident_dit_layers_on_device(), pipeline.progress_bar(total=steps) as bar:
+            if os.environ.get("H3_NZ") == "1":
+                ensure_layout(pipeline)
+            for step in range(steps):
+                image.check_request_cancellation()
+                t = [1.0 - sigmas[step]] * 2
+                args = minimax_h3_batched_forward_kwargs(
+                    branches=branches, video_rows=rows, audio_rows=[audio, audio],
+                    t_video=t, t_audio=t, imgvid_cond_timesteps=[image.MINIMAX_H3_IMGVID_COND_TIMESTEP]*2,
+                    audio_ref_cond_timesteps=[1.0]*2)
+                args["skip_mask_out_condition"] = True
+                velocity, _ = pipeline.transformer(pdd_step=step, **args)
+                for target, update in zip(rows, velocity.split([r.shape[0] for r in rows])):
+                    image._euler_target_step(target, update, 0, delta[step])
+                bar.update()
+    finally:
+        pipeline._h3_wave_active = False
+        _layout.reset(marker)
+    return rows
+
+
+def decode(pipeline, rows, p, image):
+    image.check_request_cancellation()
+    w, h = p["canvas"]
+    latent = image.minimax_h3_unpatchify_video_tokens(
+        rows.float(), latent_shape=(1, h//32, w//32, image._LATENT_CHANNELS), patch_size=image._PATCH)
+    x = pipeline.vae.decode_latent(latent, group=pipeline._vae_group, use_cuda_graph=pipeline._vae_cuda_graph)
+    x = image.minimax_h3_quantize_image(x)  # Original final RGB -> uint8 PNG conversion.
+    if (w, h) != (p["width"], p["height"]):
+        x = image.minimax_h3_resize_image_output(x, p["width"], p["height"])
+    return x.permute(0, 2, 3, 1).contiguous().cpu()
+
+
+def register_pair():
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as image
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+    cls = image.MiniMaxH3ImagePipeline
+    original = cls.forward
+    if getattr(original, "_h3_pair", False):
+        return
+
+    @wraps(original)
+    @torch.no_grad()
+    def forward(self, request):
+        if request.num_reqs == 1:
+            return original(self, request)
+        singles = [type(request)(requests=[req]) for req in request.requests]
+        parsed = [self._parse_request(single) for single in singles]
+        if (len(parsed) != 2 or any(p["references"] or p["output_type"] == "latent" for p in parsed)
+                or any(parsed[0][k] != parsed[1][k] for k in ("width", "height", "steps", "canvas"))):
+            return [original(self, s) for s in singles]
+        print(f"[H3] paired DiT: requests=2 steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
+        rows = denoise_pair(self, parsed, image)
+        return [image.DiffusionOutput(output=decode(self, r, p, image)) for r, p in zip(rows, parsed)]
+
+    forward._h3_pair = True
+    cls.forward = forward
+    cls.supports_request_batch = True
+    MiniMaxH3Attention._run_packed_attention = isolated_attention(MiniMaxH3Attention._run_packed_attention)

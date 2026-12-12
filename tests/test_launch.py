@@ -67,6 +67,13 @@ class Launcher(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
             run.assert_not_called()
 
+    def test_wave_config(self):
+        for env in ({"H3_WAVE":"3"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
+                    {"H3_REDUCE_CHUNKS":"5"}, {"H3_PAIR_TEXT":"bad"}):
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
+                    patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                launch.main()
+
     def test_explicit_port(self):
         with patch.dict(os.environ, {"PORT": "1234"}, clear=True), \
                 patch.object(sys, "argv", ["launch.py", "--dry-run", "--port=9000"]), \

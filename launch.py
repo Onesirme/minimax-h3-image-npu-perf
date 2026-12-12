@@ -73,10 +73,20 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER"):
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
+        wave = int(os.getenv("H3_WAVE", "2" if n == 2 else "1"))
+        wait = int(os.getenv("H3_WAIT_MS", "35"))
+        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
+        if chunks not in (1, 2, 3, 4) or (chunks > 1 and wave != 2):
+            p.error("H3_REDUCE_CHUNKS must be 1..4, and chunking requires H3_WAVE=2")
+        if wave not in (1, 2) or (wave == 2 and n != 2) or not 0 <= wait <= 500:
+            p.error("H3_WAVE=2 needs TP2, H3_WAVE must be 1 or 2 and H3_WAIT_MS in [0,500]")
+        os.environ["H3_WAVE"] = str(wave)
+        if wave == 2:
+            parallel += ["--max-num-seqs", "2", "--request-batch-max-wait-ms", str(wait)]
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)

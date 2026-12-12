@@ -8,7 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**实验分支 `perf/a3-dense`** 以一张 A3、两个逻辑 die、各 64 GiB HBM 为目标。各进程独立分配显存。主机内存和设备峰值尚未在评测机测得。
+**实验分支 `v0.4`** 基于 `v0.3`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。开发机并发测试、对照组和失败记录见[逐组实验记录](experiments/README.md)。平台并发度和正式成绩未确认。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -41,6 +41,25 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
 
+### v0.4 双请求合批与通信
+
+双 die 共享一份 TP2 模型。vLLM-Omni 的请求调度器在收到兼容的同尺寸文生图请求时，最多收集两条，分别校验输入并按对应种子生成噪声。单请求、编辑任务和不兼容的请求使用原生单图路径。服务不创建额外请求。下列变量需要在启动前设置。
+
+| 变量 | 范围及作用 |
+| --- | --- |
+| `H3_WAVE` | TP2 默认 2，启用请求级合批。设为 1 恢复 v0.3 的串行调度。其他并行度仅支持 1。 |
+| `H3_WAIT_MS` | 双请求模式下的调度等待上限，默认 35 毫秒，可取 0 到 500，0 关闭主动等待。 |
+| `H3_PAIR_TEXT` | 默认 1，两条纯文本请求右侧补齐，按批维做因果注意力，裁掉补齐位置。每个卸载层的原始 BF16 权重在同批内只搬一次。设为 0 逐条编码。 |
+| `H3_REDUCE_CHUNKS` | 默认 1，使用原生 TP 通信。双请求模式下可选 2、3 或 4，沿 token 维分块，尝试重叠当前块的 HCCL AllReduce 与下一块的矩阵乘。 |
+
+双图时复用上游的 MiniMax H3 打包工具，单步一起执行两张图的稠密投影、MLP 和 TP 通信。文本细化器和主干注意力在每条请求的边界拆开 Q、K、V，分别传入真实长度与填充边界，再按原顺序拼回。两个请求各执行完整 6 步，独立 VAE 解码，每条返回一个 DiffusionOutput。没有跨请求复用噪声、嵌入或去噪结果。
+
+分块通信仅用于双图 DiT 输出投影与 MLP 下投影，使用原有 BF16 无偏置线性层和原 TP 组。各块在独立存储上归约，等待所有工作完成后再拼接，未更改编码器 FP32 归约。分块增加归约次数和拼接开销。改变批形状或后端可能改变浮点结果，需单独核验 CLIPScore。单图可用下列设置对照。
+
+```bash
+H3_WAVE=1 H3_REDUCE_CHUNKS=1 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+```
+
 ### A3 稠密计算实验
 
 以下选项只在 TP2 默认开启。各 rank 使用同一份环境配置。
@@ -52,7 +71,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 还原上一版双 die 配置可执行
 
 ```bash
-env -u MINDIE_SD_FA_TYPE H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
+env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
   bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 ```
 
@@ -73,7 +92,7 @@ env -u MINDIE_SD_FA_TYPE H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
 
 ## 验证记录
 
-### 新分支开发机自测
+### v0.3 开发机自测（并发 1，历史对照）
 
 在下文的同一台开发机使用相同的 AI Perf 0.14.0 顺序请求方式。两组都保留 6 步和 4096×4096 单张 PNG。首次去噪的权重布局整理发生在框架自带预热期，未在启动阶段加入样例或提示词。
 
@@ -151,6 +170,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
 | `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
+| `experiments/` | v0.4 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 

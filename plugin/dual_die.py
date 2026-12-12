@@ -54,6 +54,23 @@ def staged_views(packed, device):
     return {name: resident[start:end].view(shape) for name, start, end, shape in layout}
 
 
+def ensure_layout(self):
+    if not getattr(self, "_h3_nz_ready", False):
+        import torch_npu
+        count = 0
+        for block in self.transformer.blocks:
+            for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                w = layer.weight
+                if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
+                        or torch_npu.get_npu_format(w) == 29):
+                    continue
+                # Retain the Parameter object and its vLLM shard metadata.
+                w.data = torch_npu.npu_format_cast(w.data, 29)
+                count += 1
+        self._h3_nz_ready = True
+        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
+
+
 def prepare_dit_layout(pipeline):
     """Store only frozen DiT projection weights in Ascend's lossless blocked layout."""
     original = pipeline._denoise
@@ -62,20 +79,7 @@ def prepare_dit_layout(pipeline):
 
     @wraps(original)
     def denoise(self, *args, **kwargs):
-        if not getattr(self, "_h3_nz_ready", False):
-            import torch_npu
-            count = 0
-            for block in self.transformer.blocks:
-                for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
-                    w = layer.weight
-                    if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
-                            or torch_npu.get_npu_format(w) == 29):
-                        continue
-                    # Retain the Parameter object and its vLLM shard metadata.
-                    w.data = torch_npu.npu_format_cast(w.data, 29)
-                    count += 1
-            self._h3_nz_ready = True
-            print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
+        ensure_layout(self)
         return original(self, *args, **kwargs)
     denoise._h3_nz = True
     pipeline._denoise = denoise
