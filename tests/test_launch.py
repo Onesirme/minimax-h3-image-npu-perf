@@ -24,7 +24,8 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
                     self.assertEqual(command[command.index("--port")+1], "8000")
                     self.assertEqual(os.environ["H3_RECIPE_PORT"], "1")
-                    self.assertEqual(os.environ["H3_HOST_LAYERS"], "10" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_HOST_LAYERS"], "0")
+                    self.assertEqual(os.environ["H3_VISION_HOST"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_NZ"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_PIN"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_PREFETCH"], "1" if devices >= 2 else "0")
@@ -80,6 +81,8 @@ class Launcher(unittest.TestCase):
                 patch.object(sys, "argv", ["launch.py", "--dry-run"]), patch("builtins.print") as log:
             launch.main()
             self.assertIn("--max-num-seqs 2 --request-batch-max-wait-ms 35", log.call_args.args[0])
+            self.assertEqual(os.environ["H3_HOST_LAYERS"], "10")
+            self.assertEqual(os.environ["H3_VISION_HOST"], "0")
         for env in ({"H3_WAVE":"3"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
                     {"H3_REDUCE_CHUNKS":"5"}, {"H3_PAIR_TEXT":"bad"}, {"H3_CHAIN":"-1"},
                     {"H3_NZ":"0","H3_REDUCE_CHUNKS":"2"}, {"H3_LASER_IO":"9"}, {"H3_DIT_ROPE":"bad"}):

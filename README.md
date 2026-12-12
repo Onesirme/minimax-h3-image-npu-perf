@@ -8,7 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**版本 `v0.7`** 基于 `v0.6`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。公开 4K 样例单请求均值 14.80 秒，尚未测本版的正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
+**实验分支 `v0.8`** 基于 `v0.7`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -18,7 +18,7 @@ tags:
 | [weixin_48871913 #8659](https://gitcode.com/Ascend/model-agent/merge_requests/8659) | `05acbb52bc3465d8b9dcf72379336d0472181372` | 直接写入发送区，用接收缓冲区视图还原顺序，避免合并后再整块拷贝 |
 | [Bug_Factory_w #9057](https://gitcode.com/Ascend/model-agent/merge_requests/9057) | `174cdc456c65a3cd44a6c6d936ffb6dc960f27b6` | 只清零双 die 分配不齐时的空槽，保留有效块的完整写入 |
 
-服务使用 vLLM-Omni 和评测机挂载的官方权重。双设备时，DiT 全程驻留 NPU，文本编码器按层分配到主机和 NPU。VAE 将同一张图片的同形分块合批解码，再按行合并相同宽度的接缝计算。仓库不含模型权重、预生成图片或预编译产物。
+服务使用 vLLM-Omni 和评测机挂载的官方权重。双设备时，DiT 全程驻留 NPU，单图模式的文本解码层默认全部驻留 NPU。VAE 将同一张图片的同形分块合批解码，再按行合并相同宽度的接缝计算。仓库不含模型权重、预生成图片或预编译产物。
 
 ## 启动
 
@@ -37,9 +37,17 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 ## 实现与精度
 
 1. **加载与内存分配**。启动器依据 PyTorch 可见的逻辑 NPU 数量和调度器掩码选择并行度，不扩大设备可见范围。关闭多线程权重加载，减少分片同时驻留造成的内存峰值。使用 eager 执行和可扩展内存段。实际占用取决于容器配额和权重布局。
-2. **文本编码器分层放置**。在 TP2 下，插件在原生解码层构造时将前 10 层分片直接分配到 CPU。沿用上游权重加载器完成切分、融合参数装载与完整性检查。首次放置时包装这些层，每次调用只将当前层参数和缓冲区原样送往计算设备，通过 `torch.func.functional_call` 运行原层。其余层保留在 NPU。主机层只参与文本编码，六次 DiT 前向无需反复搬运这些层。未增加每请求从磁盘重读权重的路径。
+2. **文本编码器分层放置**。在 TP2 且设置正数 `H3_HOST_LAYERS` 时，插件在解码层构造时将指定数量的前部层分片直接分配到 CPU。沿用上游权重加载器完成切分、融合参数装载与完整性检查。首次放置时包装这些层，每次调用只将当前层参数和缓冲区原样送往计算设备，通过 `torch.func.functional_call` 运行原层。其余层保留在 NPU。主机层只参与文本编码，六次 DiT 前向无需反复搬运这些层。未增加每请求从磁盘重读权重的路径。
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
+
+### v0.8 单图权重放置
+
+双 die 逐张推理默认使用 `H3_HOST_LAYERS=0 H3_VISION_HOST=1`。文本编码器不再逐请求搬运解码层权重。Qwen3-VL 输入视觉塔的 Transformer 块、merger 和 DeepStack merger 在 CPU 完整加载并校验。纯文生图不会调用这些模块。输入含图像时，进入对应模块才传输权重并调用原始计算。首个 patch embedding、位置组件、文生图 DiT 和 VAE 保留在 NPU。视觉输入路径只做了合成模块回归，本轮 A3 性能测试限定纯文生图。
+
+- 设置 `H3_WAVE=2` 时仍默认卸载 10 个文本层，为合批留出空间。指定正数文本层时默认关闭视觉模块按需传输。
+- 显存余量不足时可设置 `H3_HOST_LAYERS=3 H3_VISION_HOST=1`，进一步减少常驻显存。设置 `H3_HOST_LAYERS=10 H3_VISION_HOST=0` 可恢复上一版权重布局。
+- Triton-Ascend 可直接读取 48 维旋转半区，省去填充到 64 维所需的掩码，保留全部 96 个旋转维度与 32 个直通维度。
 
 ### v0.7 Attention 与 DiT
 
@@ -47,10 +55,10 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 - **DiT 投影与旋转**。TP2 单图 QKV 的本地 BF16 无偏置投影按行切成两块，直接写进同一输出张量。保留原生 NPU RMSNorm。每个 Triton 程序负责一个 token 的 28 个头，使用原始 BF16 位置表，以 FP32 旋转前 96 维，最后 32 维原样复制。MLP 第一层保留整块计算。
 - **适用范围**。仅 TP2 且 `H3_NZ=1` 时默认启用。处理 28 头、头宽 128 的图像主干，短序列或不匹配的布局走原路径。需要容器中的 Triton-Ascend、torch_npu 和兼容的 MindIE-SD。首次使用需编译内核，测试报告单列预热时间。
 
-设置 `H3_LASER_IO=0` 恢复原生 Attention 前后处理，设置 `H3_DIT_ROPE=0` 恢复原生 QKV 投影及旋转。两项同时关闭可复测 v0.6 的默认路径。
+设置 `H3_LASER_IO=0` 恢复原生 Attention 前后处理，设置 `H3_DIT_ROPE=0` 恢复原生 QKV 投影及旋转。两项同时关闭并恢复 10 个文本层卸载可复测 v0.6 的默认路径。
 
 ```bash
-H3_LASER_IO=0 H3_DIT_ROPE=0 bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image
+H3_HOST_LAYERS=10 H3_LASER_IO=0 H3_DIT_ROPE=0 bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image
 ```
 
 ### v0.6 双 die 投影与跨层融合
@@ -59,11 +67,11 @@ DiT 的注意力输出和 MLP 下投影使用 TP2。长序列的矩阵乘按行�
 
 在 50 层主干中，将每层 MLP 结束处的残差更新交给下一层的首个 RMSNorm 和 AdaLN 一起执行。使用镜像自带的 `indexed_gate_rms_norm_scale_shift`，在原位置将残差舍入至 BF16，再以 FP32 归一化。第一层单独做入口归一化，最后一层单独更新残差。每步合并 49 处，6 步共 294 处。带有 ControlNet 输入时回到原生层调用。各层仍按依赖顺序执行。
 
-默认使用 `H3_WAVE=1` 逐张处理请求，保留双 die 切分和前 10 层权重预取。两条公开请求同时到达时，首图用时 15.62 秒，双图 31.10 秒。改用 `H3_WAVE=2` 合批后，首图 30.75 秒，双图 30.88 秒。两种调度的像素结果不同。对照时可设置 `H3_REDUCE_CHUNKS=1 H3_CHAIN=0` 关闭两项计算与通信优化。
+v0.6 默认使用 `H3_WAVE=1` 逐张处理请求，保留双 die 切分和前 10 层权重预取。两条公开请求同时到达时，首图用时 15.62 秒，双图 31.10 秒。改用 `H3_WAVE=2` 合批后，首图 30.75 秒，双图 30.88 秒。两种调度的像素结果不同。对照时可设置 `H3_REDUCE_CHUNKS=1 H3_CHAIN=0` 关闭两项计算与通信优化。
 
 ### v0.5 前 10 层权重预取
 
-默认 TP2 下 `H3_PREFETCH=1`。把文本编码器前 10 层的权重分片留在锁页主机内存，每个 rank 在文本前向期间申请两个可复用的 NPU 缓冲区。层号从 0 开始，偶数层用 A，奇数层用 B。第 0 层先传到 A，在计算流读取 A 的同时独立拷贝流将第 1 层搬到 B。随后交替使用两个位置直到第 9 层。每层的输出仍是下一层的输入，所有计算保持原顺序。
+以 `H3_HOST_LAYERS=10 H3_PREFETCH=1` 为例。把文本编码器前 10 层的权重分片留在锁页主机内存，每个 rank 在文本前向期间申请两个可复用的 NPU 缓冲区。层号从 0 开始，偶数层用 A，奇数层用 B。第 0 层先传到 A，在计算流读取 A 的同时独立拷贝流将第 1 层搬到 B。随后交替使用两个位置直到第 9 层。每层的输出仍是下一层的输入，所有计算保持原顺序。
 
 每次拷贝后记录 NPU 事件，计算流只等当前层的就绪事件。覆盖缓冲区前，拷贝流等待该位置上一轮的计算结束。请求返回或出现异常时，计算流等待未完成的拷贝。每次文本前向都重新搬运，不保留上一请求的状态。双缓冲涉及权重传输与计算，前一版 `H3_REDUCE_CHUNKS` 则作用于两个 die 之间的归约。
 
@@ -99,7 +107,7 @@ H3_WAVE=1 H3_PREFETCH=0 H3_REDUCE_CHUNKS=1 H3_CHAIN=0 bash start.sh --model-dir 
 以下选项只在 TP2 默认开启。各 rank 使用同一份环境配置。
 
 - `H3_NZ=1` 在首次去噪前将每个 DiT 块的 QKV、注意力输出和两个 MLP 投影权重转为 FRACTAL_NZ 布局。设为 0 保留镜像布局并关闭 v0.6 分块与跨层融合。
-- `H3_HOST_LAYERS=10` 减少每次文本编码时的主机传输。每个 rank 的十层打包参数约 4.54 GiB。`H3_PIN=1` 优先将其分配在锁页内存，随后在计算流上发起非阻塞拷贝，原始 CPU 参数保持存活。锁页分配失败时使用普通主机内存。显存紧张时可将主机层数调回 20。
+- 使用 `H3_HOST_LAYERS=10` 时会在编码前预取权重。每个 rank 的十层打包参数约 4.54 GiB。`H3_PIN=1` 优先将其分配在锁页内存，随后在计算流上发起非阻塞拷贝，原始 CPU 参数保持存活。锁页分配失败时使用普通主机内存。显存紧张时可将主机层数调回 20。
 - `H3_LASER=1` 在未指定 `MINDIE_SD_FA_TYPE` 时选择镜像支持的 `ascend_laser_attention`。使用完整稠密注意力。上游将 Q、K、V 按 256 缩放以避免 FP16 中间值溢出，并相应调整注意力系数及输出。该路径和默认变长注意力存在数值差异。对照实验请先取消外部的 `MINDIE_SD_FA_TYPE`，再设 `H3_LASER=0`。
 
 还原 v0.2 双 die 配置可执行
@@ -119,7 +127,7 @@ env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_PREFETCH=0 H3_HOST_LAYERS=20 H3_LASER=0 H3
 | 逻辑设备数 | 执行策略 | 注意事项 |
 | --- | --- | --- |
 | 1 | 原生 DiT 与文本编码器逐层卸载 | 需要约 124 GiB 主机权重空间及额外运行内存，低内存单设备无法保证启动 |
-| 2 | DiT TP2、文本编码器 TP2，前 10 层由主机供给 | 双 64 GiB 开发机已实测，采样值见下文 |
+| 2 | DiT TP2、文本编码器 TP2，逐张模式下文本层常驻 | 双 64 GiB 开发机已实测，采样值见下文 |
 | 4 / 8 | 仅在资源允许且显式指定时采用 TP4 / TP8 | 权重常驻，使用原生并行 VAE 分块 |
 
 默认最多使用两个可见逻辑设备。`H3_DEVICES` 或 `--devices` 可指定 1、2、4、8，但不能超过可见数量。`H3_HOST_LAYERS` 仅在 TP2 时允许设置为 0 至 50，调大可降低 NPU 权重占用，同时增加主机内存与传输量。0 关闭分层。`H3_ROWS=0` 恢复官方拼图，可在同一设备布局下单独对照。`PYTORCH_NPU_ALLOC_CONF` 默认 `expandable_segments:True`，保留外部设定。插件仅作用于本次服务进程及子进程。
@@ -204,7 +212,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
 | `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
-| `experiments/` | v0.4 至 v0.7 公开样例实验、复现命令及测试状态 |
+| `experiments/` | v0.4 至 v0.8 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 

@@ -34,13 +34,50 @@ class HostBlock(nn.Module):
         return torch.func.functional_call(self.block, tensors, (hidden_states, *args), kwargs, strict=True)
 
 
-def split_encoder(encoder, count):
+class VisionOnDemand(nn.Module):
+    """Leave image-input weights on CPU until this specific module is called."""
+    def __init__(self, block):
+        super().__init__()
+        self.block = block.to("cpu")
+
+    def forward(self, hidden_states, *args, **kwargs):
+        tensors = {name: t.to(hidden_states.device) for name, t in itertools.chain(
+            self.block.named_parameters(), self.block.named_buffers())}
+        return torch.func.functional_call(
+            self.block, tensors, (hidden_states, *args), kwargs, strict=True)
+
+
+def place_vision(vision, device):
+    # Patch embedding stays on device, including the first parameter used
+    # by encode_ids to check placement. Preserve all vision weight loaders.
+    for name, child in vision.named_children():
+        if name not in ("blocks", "deepstack_merger_list", "merger"):
+            child.to(device)
+    for group in (vision.blocks, vision.deepstack_merger_list):
+        for i, block in enumerate(group):
+            group[i] = VisionOnDemand(block).eval()
+    vision.merger = VisionOnDemand(vision.merger).eval()
+    size = sum(p.numel() * p.element_size() for p in vision.parameters() if p.device.type == "cpu")
+    print(f"[H3] vision on demand: {size / 2**30:.3f} GiB host per rank", flush=True)
+
+
+def split_encoder(encoder, count, vision_host=False):
     decoder = encoder.MiniMaxH3Qwen3VLTextDecoderLayer
     owner = encoder.MiniMaxH3Qwen3VLEncoder
     if getattr(owner, "_h3_split", False):
         return
     original_init = decoder.__init__
     original_load = owner.load_to_device
+    if vision_host:
+        tower = encoder.MiniMaxH3Qwen3VLVisionModel
+        make_vision = tower.__init__
+
+        @functools.wraps(make_vision)
+        def init_vision(self, *args, **kwargs):
+            with torch.device("cpu"):
+                make_vision(self, *args, **kwargs)
+
+        tower.__init__ = init_vision
 
     @functools.wraps(original_init)
     def init(block, *args, **kwargs):
@@ -67,7 +104,10 @@ def split_encoder(encoder, count):
         if len(host_ids) != count:
             raise RuntimeError(f"H3 encoder layout changed: expected {count} host layers, found {len(host_ids)}")
         # Upstream's text_model.to(device) would rematerialize the whole encoder.
-        self.vision.to(self.device_target)
+        if vision_host:
+            place_vision(self.vision, self.device_target)
+        else:
+            self.vision.to(self.device_target)
         for child in text.children():
             if child is not text.layers:
                 child.to(self.device_target)
@@ -79,7 +119,7 @@ def split_encoder(encoder, count):
                 text.layers[i] = HostBlock(layer).eval()
             else:
                 layer.to(self.device_target)
-        if os.environ.get("H3_PREFETCH") == "1":
+        if count and os.environ.get("H3_PREFETCH") == "1":
             enable_prefetch(text, count, self.device_target)
         self._h3_placed = True
         packed = sum(text.layers[i].packed is not None for i in host_ids)
@@ -144,8 +184,9 @@ def register():
         from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
         prepare_dit_layout(MiniMaxH3ImagePipeline)
     count = int(os.getenv("H3_HOST_LAYERS", "0"))
-    if count:
-        split_encoder(encoder, count)
+    vision_host = os.getenv("H3_VISION_HOST") == "1"
+    if count or vision_host:
+        split_encoder(encoder, count, vision_host)
     chunk = int(os.getenv("H3_TILE_CHUNK", "0"))
     if chunk > 0 and not getattr(image_vae, "_h3_gather", False):
         if all(hasattr(image_vae, k) for k in ("_run_tiles", "_group_world", "dist")):

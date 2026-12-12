@@ -66,7 +66,8 @@ def main():
         if not (model / "text_encoder").is_dir():
             print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
     try:
-        layers = int(os.getenv("H3_HOST_LAYERS", "10" if n == 2 else "0"))
+        wave = int(os.getenv("H3_WAVE", "1"))
+        layers = int(os.getenv("H3_HOST_LAYERS", "10" if n == 2 and wave == 2 else "0"))
         chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
         if not 0 <= chunk <= 256:
             p.error("H3_TILE_CHUNK must be in [0,256]")
@@ -74,11 +75,11 @@ def main():
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
         for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT",
-                    "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE"):
+                    "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
-        wave = int(os.getenv("H3_WAVE", "1"))
+        os.environ["H3_VISION_HOST"] = os.getenv("H3_VISION_HOST", "0" if layers else "1") if n == 2 else "0"
         wait = int(os.getenv("H3_WAIT_MS", "35"))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
