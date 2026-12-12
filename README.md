@@ -31,6 +31,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 - 直接以前台进程启动。使用镜像内的 Python、torch_npu、vLLM 和 vLLM-Omni，不执行 pip 安装。模型目录须包含官方 `model_index.json`、DiT、VAE、PDD、分词器及处理器文件。文本编码器优先使用 `text_encoder/`，否则由原生加载器从本机缓存查找官方依赖。
 - 默认 HTTP 端口为 `8000`。未指定端口和自定义主机时，同一服务也尝试监听本机 `127.0.0.1:18089`，供昇腾部署示例使用。显式 `--port` 优先于 `PORT`，二者任一设置时仅使用指定端口。
 - 查询 `GET /v1/models`，使用首个返回的模型 ID（默认是传入的权重绝对路径）。向 `POST /v1/images/generations` 发送标准文生图请求。保留提示词、随机种子、尺寸、6 步采样、引导系数 1、单图、CPU 随机数生成器、无损 PNG 和 b64_json。
+- 参考镜像的图片接口只比较首个模型名，其他已公布的名称也可能报 HTTP 400。通过 vLLM 的 `--middleware` 注册 `plugin/h3_alias.py`，仅在文生图接口将同一权重的已登记别名解析为首个名称。支持短名、MiniMaxAI 和 MiniMax 仓库名、两种挂载路径及传入路径。其余请求字段不变，未知模型继续交给框架校验。
 - 脚本只启动服务。性能评测和精度评测由外部官方脚本执行，不在启动阶段发出推理请求。
 
 ## 实现与精度
@@ -56,6 +57,17 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 ## 验证记录
 
+### 主分支接口验证
+
+2026-12-12 在 A3 双 64 GiB、主机配额 128 GiB、CANN 9.2.1、vLLM 0.33.0、vLLM-Omni `eb8b991f` 上完成 TP2 服务自测。权重路径为 `/workspace/model_weights/MiniMax-H3-Image`。使用赛题发布页两条公开样例，按原始参数顺序请求。
+
+| 请求模型名称 | 样例 | HTTP | 图片 |
+| --- | --- | --- | --- |
+| `MiniMax-H3-Image` | zh4k-001 | 200 | 单张 4096×4096 PNG |
+| `/home/model_weights/MiniMax-H3-Image` | zh4k-002 | 200 | 单张 4096×4096 PNG |
+
+两次别名请求的 RGB 像素 SHA-256 都与原版主路径的对应结果一致。另用当前挂载路径完成两次直接请求，输出与对应别名请求逐字节一致。无关模型名仍返回 400。13 项回归测试通过。首轮 AI Perf 客户端因权重目录移动而在加载分词器时中断，上表记录独立 HTTP 自测。官方精度脚本的失败日志没有响应正文，需由平台复评确认。
+
 本地在 Python 3.12、PyTorch 2.8 CPU 上以固定随机种子构造分块，对照参考镜像对应的 [image_vae.py](https://github.com/vllm-project/vllm-omni/blob/eb8b991ff692c3c304472044ef18772c65bc7eee/vllm_omni/diffusion/models/minimax_h3/image_vae.py)。4K 用例使用 256 像素块和最小 64 像素重叠，网格为 21 × 21。
 
 | 4096 × 4096 三通道拼图 | 对照元素数 | 不一致元素 | 原生 / 优化后 _blend 调用次数 |
@@ -68,7 +80,7 @@ Linux CPU 回归共 16 项通过。双进程 Gloo 测试将 441 个合成 BF16 �
 | 官方指标 | 条件 | 当前状态 |
 | --- | --- | --- |
 | CLIPScore | 同批样本对照，门槛 ≥ 0.375 | 未实测，尚无法判定达标 |
-| AI Perf 端到端耗时 | 官方脚本、aiperf 0.14.0、30 题 | 未实测 |
+| AI Perf 端到端耗时 | 官方脚本、aiperf 0.14.0、平台题库 | 待复评 |
 
 ### 复现
 
@@ -81,6 +93,8 @@ GLOO_SOCKET_IFNAME=lo H3_TEST_4K=1 OMNI_SOURCE=../vllm-omni python3 -m unittest 
 
 # 仅用于人工联调，服务就绪后在另一终端运行
 python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed 42
+# 通过短名称检查相同权重
+python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed 42 --model MiniMax-H3-Image --output runs/alias.png
 ```
 
 本地测试使用 torch、Pillow、uvicorn。缺少上游源码时会跳过源码契约、拼图和双进程对照。双进程测试需要可用的 Gloo 传输层。`H3_TEST_4K=1` 为测试额外启用完整尺寸的合成像素对照，不参与服务启动。人工联调脚本会检查返回数量、PNG 完整性和尺寸，并把图片保存到 `runs/sample.png`。正式评测请另用官方 AI Perf 和 CLIPScore 脚本，保留同一提交的原始结果。
@@ -97,6 +111,8 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 
 ## 技术参考
+
+- [Ascend-SACT 的 MiniMax-H3-Image-NPU 文生图调用示例](https://ai.gitcode.com/Ascend-SACT/MiniMax-H3-Image-NPU) 使用权重路径作为模型名。这里使用评测镜像已有的实现，未套用其针对另一版本的补丁。
 
 - [vLLM-Omni 初始模型支持](https://github.com/vllm-project/vllm-omni/pull/10120) 和 [昇腾部署配置](https://github.com/vllm-project/vllm-omni/blob/486ea32b732b278f2d1e0784021185932c34f2e3/recipes/MiniMaxAI/MiniMax-H3-Image-NPU.md) 提供了原生 pipeline、TP 和逐层卸载配置。
 - [MindIE-SD 的 H3-Image 昇腾指南](https://github.com/Ascend/MindIE-SD/blob/dev/examples/minimax-h3-image/infer.md) 提供了权重布局和 A3 环境参考。

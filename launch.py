@@ -80,9 +80,12 @@ def main():
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
     if os.getenv("VLLM_PLUGINS") is not None:
         os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (os.environ["VLLM_PLUGINS"], "h3_a3")))
-    names = list(dict.fromkeys((str(model), "MiniMax-H3-Image", "MiniMaxAI/MiniMax-H3-Image")))
+    names = list(dict.fromkeys((str(model), "MiniMax-H3-Image", "MiniMaxAI/MiniMax-H3-Image",
+                                "MiniMax/MiniMax-H3-Image", DEFAULT,
+                                "/workspace/model_weights/MiniMax-H3-Image")))
     cmd = [sys.executable, str(ROOT / "serve.py"), "serve", str(model), "--omni",
            "--served-model-name", *names, "--host", args.host, "--port", str(args.port),
+           "--middleware", "h3_alias.ImageModelAlias",
            "--enforce-eager", "--disable-multithread-weight-load",
            "--init-timeout", "3600", "--stage-init-timeout", "3600", *parallel]
     print(f"[H3] logical devices={n}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}, "
