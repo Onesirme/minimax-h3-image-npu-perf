@@ -5,6 +5,7 @@ import os
 
 import torch
 from torch import nn
+from dual_die import pack_host, staged_views, tp2_tiles
 
 
 class HostBlock(nn.Module):
@@ -16,12 +17,16 @@ class HostBlock(nn.Module):
     def __init__(self, block):
         super().__init__()
         self.block = block
+        self.packed = pack_host(block) if os.getenv("H3_PACK", "1") == "1" else None
 
     def forward(self, hidden_states, *args, **kwargs):
-        tensors = {
-            name: t.to(device=hidden_states.device, non_blocking=False)
-            for name, t in itertools.chain(self.block.named_parameters(), self.block.named_buffers())
-        }
+        if self.packed is None:
+            tensors = {
+                name: t.to(device=hidden_states.device, non_blocking=False)
+                for name, t in itertools.chain(self.block.named_parameters(), self.block.named_buffers())
+            }
+        else:
+            tensors = staged_views(self.packed, hidden_states.device)
         return torch.func.functional_call(self.block, tensors, (hidden_states, *args), kwargs, strict=True)
 
 
@@ -71,7 +76,9 @@ def split_encoder(encoder, count):
             else:
                 layer.to(self.device_target)
         self._h3_placed = True
-        print(f"[H3] encoder TP2: {count} host blocks, {host_bytes / 2**30:.2f} GiB on this rank", flush=True)
+        packed = sum(text.layers[i].packed is not None for i in host_ids)
+        print(f"[H3] encoder TP2: {count} host blocks, {packed} packed, "
+              f"{host_bytes / 2**30:.2f} GiB on this rank", flush=True)
 
     decoder.__init__ = init
     owner.load_to_device = place
@@ -126,6 +133,12 @@ def register():
     count = int(os.getenv("H3_HOST_LAYERS", "0"))
     if count:
         split_encoder(encoder, count)
+    chunk = int(os.getenv("H3_TILE_CHUNK", "0"))
+    if chunk > 0 and not getattr(image_vae, "_h3_gather", False):
+        if all(hasattr(image_vae, k) for k in ("_run_tiles", "_group_world", "dist")):
+            image_vae._run_tiles = tp2_tiles(image_vae, chunk)
+            image_vae._h3_gather = True
+            print(f"[H3] TP2 async VAE gather, {chunk} tiles/rank", flush=True)
     if os.getenv("H3_ROWS", "1") == "1" and not getattr(image_vae, "_h3_rows", False):
         if hasattr(image_vae, "_assemble_tiles") and hasattr(image_vae, "_blend"):
             image_vae._assemble_tiles = row_assembler(image_vae._assemble_tiles, image_vae._blend)

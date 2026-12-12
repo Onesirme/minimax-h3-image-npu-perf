@@ -52,7 +52,8 @@ def main():
     available = (args.devices or 2) if args.dry_run else visible_count()
     if not available:
         p.error("no NPU available to torch.npu")
-    n = args.devices or max(i for i in (1, 2, 4, 8) if i <= available)
+    # One A3 card exposes two logical dies. Never auto-expand past it.
+    n = args.devices or min(2, available)
     if n > available:
         p.error(f"{n} requested but only {available} devices are visible")
     model = args.model_dir.absolute()
@@ -66,10 +67,16 @@ def main():
             print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
     try:
         layers = int(os.getenv("H3_HOST_LAYERS", "20" if n == 2 else "0"))
+        chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
+        if not 0 <= chunk <= 256:
+            p.error("H3_TILE_CHUNK must be in [0,256]")
+        if os.getenv("H3_PACK", "1") not in ("0", "1"):
+            p.error("H3_PACK must be 0 or 1")
         parallel = profile(n, layers)
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
+    os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
     if os.getenv("VLLM_PLUGINS") is not None:
         os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (os.environ["VLLM_PLUGINS"], "h3_a3")))
@@ -78,7 +85,8 @@ def main():
            "--served-model-name", *names, "--host", args.host, "--port", str(args.port),
            "--enforce-eager", "--disable-multithread-weight-load",
            "--init-timeout", "3600", "--stage-init-timeout", "3600", *parallel]
-    print(f"[H3] logical devices={n}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}",
+    print(f"[H3] logical devices={n}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}, "
+          f"pack={os.getenv('H3_PACK', '1')}, VAE tiles/rank/chunk={os.environ['H3_TILE_CHUNK']}",
           flush=True)
     if n == 1:
         print("[H3] single-device DLO needs host RAM for both components (~124 GiB plus overhead)",

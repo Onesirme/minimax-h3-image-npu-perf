@@ -8,6 +8,16 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
+**实验分支 `perf/a3-dual-die`** 以一张 A3、两个逻辑 die、各 64 GiB HBM 为目标。各进程独立分配显存。主机内存和设备峰值尚未在评测机测得。
+
+本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
+
+| 参考 | 快照提交 | 在本项目中的应用 |
+| --- | --- | --- |
+| [ddplys #8588](https://gitcode.com/Ascend/model-agent/merge_requests/8588) | `dc26cac8b60321569d611cd6d9255f7aa56d491d` | 等到下一组本地 VAE 解码结束再等待上一组通信 |
+| [weixin_48871913 #8659](https://gitcode.com/Ascend/model-agent/merge_requests/8659) | `05acbb52bc3465d8b9dcf72379336d0472181372` | 直接写入发送区，用接收缓冲区视图还原顺序，避免合并后再整块拷贝 |
+| [Bug_Factory_w #9057](https://gitcode.com/Ascend/model-agent/merge_requests/9057) | `174cdc456c65a3cd44a6c6d936ffb6dc960f27b6` | 只清零双 die 分配不齐时的空槽，保留有效块的完整写入 |
+
 服务使用 vLLM-Omni 和评测机挂载的官方权重。双设备时，DiT 全程驻留 NPU，文本编码器按层分配到主机和 NPU。VAE 逐块解码，再按行合并相同宽度的接缝计算。仓库不含模型权重、预生成图片或预编译产物。
 
 ## 启动
@@ -30,13 +40,19 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 3. **VAE 接缝合并**。每块仍按官方网格单独解码。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。该优化不改变解码器批量、分辨率、裁剪区或插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。没有新增 dtype 转换、量化、剪枝、近似注意力、跳步、跨请求特征复用或请求特判。保留框架自身与输入提示词无关的时间步投影优化。
 
-| 可见逻辑设备 | 默认策略 | 注意事项 |
+### 双 die 分支改动
+
+- **文本编码器**。上游加载器完成参数检查和 TP 切分后，按层将同类型、连续的 CPU 参数打包。各参数起始偏移按 512 字节对齐，保留参数对象和原精度。打包后的每层只发起一次主机到设备传输，以视图恢复各参数。逐层替换存储，打包时多占一层的临时主机空间。含缓冲区、混合类型或非连续布局的层沿用逐张量传输。
+- **VAE 汇集**。逻辑设备 0 和 1 分别解码偶数块和奇数块，按原生顺序每次解码一块。默认每个 die 累积 32 块后运行异步 AllGather，最多保留一个未等待的通信任务。下一组的解码可与上一组的传输重叠。按 441 块算，每个 die 的完整发送区从 221 个槽降至每组最多 32 个槽，轮次从 1 增至 7。两组发送区可短暂共存，接收结果仍保留全部有效块。没有减少总传输数据量，实际收益取决于 HCCL 开销。
+- **对照**。设置 `H3_PACK=0` 关闭打包，设置 `H3_TILE_CHUNK=0` 恢复原生 VAE 汇集。两项同时关闭可对照相同 TP2 配置下的主分支。非零块数取 1 至 256，两个 rank 必须相同。只有双设备、逐块 eager 解码且未启用梯度时走分组逻辑。
+
+| 逻辑设备数 | 执行策略 | 注意事项 |
 | --- | --- | --- |
 | 1 | 原生 DiT 与文本编码器逐层卸载 | 需要约 124 GiB 主机权重空间及额外运行内存，低内存单设备无法保证启动 |
 | 2 | DiT TP2、文本编码器 TP2，前 20 层由主机供给 | 设计目标为双 64 GiB 设备，实际峰值未测 |
-| 4 / 8 | DiT 和文本编码器分别采用 TP4 / TP8 | 权重常驻，使用原生并行 VAE 分块 |
+| 4 / 8 | 仅在资源允许且显式指定时采用 TP4 / TP8 | 权重常驻，使用原生并行 VAE 分块 |
 
-`H3_DEVICES` 或 `--devices` 可限制为 1、2、4、8，默认选择不超过可见数量的最大支持值。`H3_HOST_LAYERS` 仅在 TP2 时允许设置为 0 至 50，调大可降低 NPU 权重占用，同时增加主机内存与传输量。0 关闭分层。`H3_ROWS=0` 恢复官方拼图，可在同一设备布局下单独对照。`PYTORCH_NPU_ALLOC_CONF` 默认 `expandable_segments:True`，保留外部设定。插件仅作用于本次服务进程及子进程。
+默认最多使用两个可见逻辑设备。`H3_DEVICES` 或 `--devices` 可指定 1、2、4、8，但不能超过可见数量。`H3_HOST_LAYERS` 仅在 TP2 时允许设置为 0 至 50，调大可降低 NPU 权重占用，同时增加主机内存与传输量。0 关闭分层。`H3_ROWS=0` 恢复官方拼图，可在同一设备布局下单独对照。`PYTORCH_NPU_ALLOC_CONF` 默认 `expandable_segments:True`，保留外部设定。插件仅作用于本次服务进程及子进程。
 
 ## 验证记录
 
@@ -47,7 +63,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 | BF16 | 50,331,648 | 0 | 840 / 41 |
 | FP32 | 50,331,648 | 0 | 840 / 41 |
 
-这些数据只衡量 CPU 上的拼图一致性和函数调用次数。另以小型 BF16 模块检查分层包装前后的输出和参数恢复。完整的 NPU 推理、显存峰值、图文精度和服务延迟仍需在评测环境验证。
+Linux CPU 回归共 16 项通过。双进程 Gloo 测试将 441 个合成 BF16 像素块分别送入官方汇集及拼图路径、分组异步汇集及按行拼图路径。两个进程各自得到的 50,331,648 个数值均与对应参考结果一致。另以小型模块检查 FP16、BF16、FP32 参数打包、地址偏移、前向输出和参数恢复。测试未执行模型推理，不能据此推断 HCCL 耗时、显存峰值、CLIPScore 或端到端加速比。
 
 | 官方指标 | 条件 | 当前状态 |
 | --- | --- | --- |
@@ -61,13 +77,13 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 bash start.sh --dry-run --devices 2
 
 # 本地回归，OMNI_SOURCE 指向上面链接对应提交的源码根目录
-OMNI_SOURCE=../vllm-omni python3 -m unittest discover -s tests -v
+GLOO_SOCKET_IFNAME=lo H3_TEST_4K=1 OMNI_SOURCE=../vllm-omni python3 -m unittest discover -s tests -v
 
 # 仅用于人工联调，服务就绪后在另一终端运行
 python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed 42
 ```
 
-本地测试使用 torch、Pillow、uvicorn。缺少上游源码时会跳过源码契约和拼图对照两项。人工联调脚本会检查返回数量、PNG 完整性和尺寸，并把图片保存到 `runs/sample.png`。正式评测请另用官方 AI Perf 和 CLIPScore 脚本，保留同一提交的原始结果。
+本地测试使用 torch、Pillow、uvicorn。缺少上游源码时会跳过源码契约、拼图和双进程对照。双进程测试需要可用的 Gloo 传输层。`H3_TEST_4K=1` 为测试额外启用完整尺寸的合成像素对照，不参与服务启动。人工联调脚本会检查返回数量、PNG 完整性和尺寸，并把图片保存到 `runs/sample.png`。正式评测请另用官方 AI Perf 和 CLIPScore 脚本，保留同一提交的原始结果。
 
 ## 交付清单
 
