@@ -1,6 +1,7 @@
 ---
-license: unknown
 hardware: NPU
+tags:
+  - NPU
 ---
 
 # MiniMax-H3-Image 昇腾 A3 文生图推理优化
