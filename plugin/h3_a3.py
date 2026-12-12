@@ -6,6 +6,7 @@ import os
 import torch
 from torch import nn
 from dual_die import pack_host, prepare_dit_layout, staged_views, tp2_tiles
+from encoder_prefetch import enable_prefetch, take_if_active
 
 
 class HostBlock(nn.Module):
@@ -27,7 +28,9 @@ class HostBlock(nn.Module):
                 for name, t in itertools.chain(self.block.named_parameters(), self.block.named_buffers())
             }
         else:
-            tensors = staged_views(self.packed, hidden_states.device)
+            tensors = take_if_active(self, hidden_states.device)
+            if tensors is None:
+                tensors = staged_views(self.packed, hidden_states.device)
         return torch.func.functional_call(self.block, tensors, (hidden_states, *args), kwargs, strict=True)
 
 
@@ -76,6 +79,8 @@ def split_encoder(encoder, count):
                 text.layers[i] = HostBlock(layer).eval()
             else:
                 layer.to(self.device_target)
+        if os.environ.get("H3_PREFETCH") == "1":
+            enable_prefetch(text, count, self.device_target)
         self._h3_placed = True
         packed = sum(text.layers[i].packed is not None for i in host_ids)
         print(f"[H3] encoder TP2: {count} host blocks, {packed} packed, "

@@ -27,6 +27,7 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_HOST_LAYERS"], "10" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_NZ"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_PIN"], "1" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_PREFETCH"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
                                      "ascend_laser_attention" if devices >= 2 else None)
                     self.assertEqual(os.environ["H3_TILE_CHUNK"], "32" if devices >= 2 else "0")
@@ -46,7 +47,7 @@ class Launcher(unittest.TestCase):
                 self.assertIn("--num-gpus " + env.get("H3_DEVICES", "2"), log.call_args.args[0])
         for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"},
                     {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}, {"H3_NZ": "bad"},
-                    {"H3_LASER": "2"}, {"H3_PIN": "3"}):
+                    {"H3_LASER": "2"}, {"H3_PIN": "3"}, {"H3_PREFETCH": "3"}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exc:
                 launch.main()

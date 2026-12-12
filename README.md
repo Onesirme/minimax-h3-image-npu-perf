@@ -8,7 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**实验分支 `v0.4`** 基于 `v0.3`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。开发机并发测试、对照组和失败记录见[逐组实验记录](experiments/README.md)。平台并发度和正式成绩未确认。
+**实验分支 `v0.5`** 基于 `v0.4`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。参见 [10 层双缓冲对照](experiments/prefetch/README.md)和 [v0.4 并发与通信实验](experiments/README.md)。平台并发度和正式成绩未确认。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -41,6 +41,19 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
 
+### v0.5 前 10 层权重预取
+
+默认 TP2 下 `H3_PREFETCH=1`。把文本编码器前 10 层的权重分片留在锁页主机内存，每个 rank 在文本前向期间申请两个可复用的 NPU 缓冲区。层号从 0 开始，偶数层用 A，奇数层用 B。第 0 层先传到 A，在计算流读取 A 的同时独立拷贝流将第 1 层搬到 B。随后交替使用两个位置直到第 9 层。每层的输出仍是下一层的输入，所有计算保持原顺序。
+
+每次拷贝后记录 NPU 事件，计算流只等当前层的就绪事件。覆盖缓冲区前，拷贝流等待该位置上一轮的计算结束。请求返回或出现异常时，计算流等待未完成的拷贝。每次文本前向都重新搬运，不保留上一请求的状态。双缓冲涉及权重传输与计算，前一版 `H3_REDUCE_CHUNKS` 则作用于两个 die 之间的归约。
+
+设置 `H3_PREFETCH=0` 关闭预取。未启用打包、锁页失败、不同层的数据类型不一致或主机层数少于 2 时沿用逐层传输。以下为复测命令。
+
+```bash
+H3_HOST_LAYERS=10 H3_WAVE=2 H3_PREFETCH=1 H3_REDUCE_CHUNKS=1 \
+  bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image
+```
+
 ### v0.4 双请求合批与通信
 
 双 die 共享一份 TP2 模型。vLLM-Omni 的请求调度器在收到兼容的同尺寸文生图请求时，最多收集两条，分别校验输入并按对应种子生成噪声。单请求、编辑任务和不兼容的请求使用原生单图路径。服务不创建额外请求。下列变量需要在启动前设置。
@@ -57,7 +70,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 分块通信仅用于双图 DiT 输出投影与 MLP 下投影，使用原有 BF16 无偏置线性层和原 TP 组。各块在独立存储上归约，等待所有工作完成后再拼接，未更改编码器 FP32 归约。分块增加归约次数和拼接开销。改变批形状或后端可能改变浮点结果，需单独核验 CLIPScore。单图可用下列设置对照。
 
 ```bash
-H3_WAVE=1 H3_REDUCE_CHUNKS=1 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+H3_WAVE=1 H3_PREFETCH=0 H3_REDUCE_CHUNKS=1 bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 ```
 
 ### A3 稠密计算实验
@@ -71,7 +84,7 @@ H3_WAVE=1 H3_REDUCE_CHUNKS=1 bash start.sh --model-dir /home/model_weights/MiniM
 还原上一版双 die 配置可执行
 
 ```bash
-env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
+env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_PREFETCH=0 H3_HOST_LAYERS=20 H3_LASER=0 H3_NZ=0 H3_PIN=0 \
   bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 ```
 
@@ -170,7 +183,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
 | `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
-| `experiments/` | v0.4 公开样例实验、复现命令及测试状态 |
+| `experiments/` | v0.4 和 v0.5 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 

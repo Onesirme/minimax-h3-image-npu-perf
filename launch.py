@@ -73,7 +73,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT"):
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_PREFETCH"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
@@ -90,7 +90,7 @@ def main():
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
-    for key in ("H3_NZ", "H3_PIN", "H3_LASER"):
+    for key in ("H3_NZ", "H3_PIN", "H3_LASER", "H3_PREFETCH"):
         os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
     if os.environ["H3_LASER"] == "1":
         os.environ.setdefault("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
