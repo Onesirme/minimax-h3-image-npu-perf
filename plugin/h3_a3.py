@@ -5,7 +5,7 @@ import os
 
 import torch
 from torch import nn
-from dual_die import pack_host, staged_views, tp2_tiles
+from dual_die import pack_host, prepare_dit_layout, staged_views, tp2_tiles
 
 
 class HostBlock(nn.Module):
@@ -17,7 +17,8 @@ class HostBlock(nn.Module):
     def __init__(self, block):
         super().__init__()
         self.block = block
-        self.packed = pack_host(block) if os.getenv("H3_PACK", "1") == "1" else None
+        pin = os.getenv("H3_PIN", "0") == "1"
+        self.packed = pack_host(block, pin=pin) if os.getenv("H3_PACK", "1") == "1" else None
 
     def forward(self, hidden_states, *args, **kwargs):
         if self.packed is None:
@@ -130,6 +131,9 @@ def row_assembler(native, blend):
 def register():
     from vllm_omni.diffusion.models.minimax_h3 import encoder, image_vae
 
+    if os.getenv("H3_NZ", "0") == "1":
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
+        prepare_dit_layout(MiniMaxH3ImagePipeline)
     count = int(os.getenv("H3_HOST_LAYERS", "0"))
     if count:
         split_encoder(encoder, count)

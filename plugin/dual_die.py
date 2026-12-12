@@ -4,7 +4,7 @@ from functools import wraps
 import torch
 
 
-def pack_host(block):
+def pack_host(block, pin=False):
     """Rebase dense frozen CPU parameters onto one aligned backing store.
 
     Called on an already loaded layer. Do not change Parameter identities,
@@ -26,7 +26,14 @@ def pack_host(block):
         end = start + p.numel()
         layout.append((name, start, end, p.shape))
     # Only one layer of additional storage is live while replacing old shards.
-    flat = torch.empty(end, dtype=dtype, device="cpu")
+    if pin:
+        try:
+            flat = torch.empty(end, dtype=dtype, device="cpu", pin_memory=True)
+        except RuntimeError as error:
+            print(f"[H3] pinned allocation failed, using pageable host memory: {error}", flush=True)
+            flat = torch.empty(end, dtype=dtype, device="cpu")
+    else:
+        flat = torch.empty(end, dtype=dtype, device="cpu")
     with torch.no_grad():
         last = 0
         for (_, p), (_, start, end, shape) in zip(params, layout):
@@ -43,8 +50,35 @@ def staged_views(packed, device):
     flat, layout = packed
     # One copy on the current stream. The following layer consumes these
     # views on that same stream. No second persistent device weight bank.
-    resident = flat.to(device=device, non_blocking=False)
+    resident = flat.to(device=device, non_blocking=(device != "cpu" and flat.is_pinned()))
     return {name: resident[start:end].view(shape) for name, start, end, shape in layout}
+
+
+def prepare_dit_layout(pipeline):
+    """Store only frozen DiT projection weights in Ascend's lossless blocked layout."""
+    original = pipeline._denoise
+    if getattr(original, "_h3_nz", False):
+        return
+
+    @wraps(original)
+    def denoise(self, *args, **kwargs):
+        if not getattr(self, "_h3_nz_ready", False):
+            import torch_npu
+            count = 0
+            for block in self.transformer.blocks:
+                for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                    w = layer.weight
+                    if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
+                            or torch_npu.get_npu_format(w) == 29):
+                        continue
+                    # Retain the Parameter object and its vLLM shard metadata.
+                    w.data = torch_npu.npu_format_cast(w.data, 29)
+                    count += 1
+            self._h3_nz_ready = True
+            print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
+        return original(self, *args, **kwargs)
+    denoise._h3_nz = True
+    pipeline._denoise = denoise
 
 
 def decode_batch(tiles, fn, batch):

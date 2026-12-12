@@ -66,19 +66,24 @@ def main():
         if not (model / "text_encoder").is_dir():
             print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
     try:
-        layers = int(os.getenv("H3_HOST_LAYERS", "20" if n == 2 else "0"))
+        layers = int(os.getenv("H3_HOST_LAYERS", "10" if n == 2 else "0"))
         chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
         if not 0 <= chunk <= 256:
             p.error("H3_TILE_CHUNK must be in [0,256]")
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        if os.getenv("H3_PACK", "1") not in ("0", "1"):
-            p.error("H3_PACK must be 0 or 1")
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER"):
+            if os.getenv(key, "1") not in ("0", "1"):
+                p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
+    for key in ("H3_NZ", "H3_PIN", "H3_LASER"):
+        os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
+    if os.environ["H3_LASER"] == "1":
+        os.environ.setdefault("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
     os.environ["H3_TILE_BATCH"] = str(min(batch, chunk) if n == 2 and chunk else 1)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
@@ -98,6 +103,8 @@ def main():
     if n == 1:
         print("[H3] single-device DLO needs host RAM for both components (~124 GiB plus overhead)",
               file=sys.stderr)
+    print(f"[H3] pin={os.environ['H3_PIN']} NZ={os.environ['H3_NZ']} "
+          f"FA={os.environ.get('MINDIE_SD_FA_TYPE', 'native')}", flush=True)
     print(shlex.join(cmd), flush=True)
     if not args.dry_run:
         os.execv(sys.executable, cmd)

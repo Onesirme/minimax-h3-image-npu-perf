@@ -24,7 +24,11 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
                     self.assertEqual(command[command.index("--port")+1], "8000")
                     self.assertEqual(os.environ["H3_RECIPE_PORT"], "1")
-                    self.assertEqual(os.environ["H3_HOST_LAYERS"], "20" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_HOST_LAYERS"], "10" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_NZ"], "1" if devices >= 2 else "0")
+                    self.assertEqual(os.environ["H3_PIN"], "1" if devices >= 2 else "0")
+                    self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
+                                     "ascend_laser_attention" if devices >= 2 else None)
                     self.assertEqual(os.environ["H3_TILE_CHUNK"], "32" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_TILE_BATCH"], "8" if devices >= 2 else "1")
                     self.assertEqual(command[command.index("--num-gpus")+1], str(min(devices, 2)))
@@ -41,11 +45,19 @@ class Launcher(unittest.TestCase):
                 self.assertEqual(os.environ["H3_TILE_CHUNK"], expected)
                 self.assertIn("--num-gpus " + env.get("H3_DEVICES", "2"), log.call_args.args[0])
         for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"},
-                    {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}):
+                    {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}, {"H3_NZ": "bad"},
+                    {"H3_LASER": "2"}, {"H3_PIN": "3"}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exc:
                 launch.main()
             self.assertEqual(exc.exception.code, 2)
+
+    def test_native_attention_and_explicit_override(self):
+        for env, expected in (({"H3_LASER": "0"}, None),
+                              ({"MINDIE_SD_FA_TYPE": "fused_attn_score"}, "fused_attn_score")):
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]):
+                launch.main()
+                self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"), expected)
 
     def test_quota(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=2), \
