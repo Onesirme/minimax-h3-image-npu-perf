@@ -73,7 +73,8 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_PREFETCH", "H3_CHAIN"):
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT",
+                    "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
@@ -97,6 +98,10 @@ def main():
         os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
     if os.environ["H3_LASER"] == "1":
         os.environ.setdefault("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    use_laser = (can_chunk and os.environ["H3_LASER"] == "1"
+                 and os.getenv("MINDIE_SD_FA_TYPE") == "ascend_laser_attention")
+    os.environ["H3_LASER_IO"] = os.getenv("H3_LASER_IO", "1") if use_laser else "0"
+    os.environ["H3_DIT_ROPE"] = os.getenv("H3_DIT_ROPE", "1") if can_chunk else "0"
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
     os.environ["H3_TILE_BATCH"] = str(min(batch, chunk) if n == 2 and chunk else 1)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))

@@ -66,6 +66,11 @@ def ensure_layout(self):
             from block_chain import install_chain
             from vllm_omni.diffusion.layers import indexed_modulation
             install_chain(self.transformer, indexed_modulation)
+        laser_io = os.getenv("H3_LASER_IO") == "1"
+        dit_rope = os.getenv("H3_DIT_ROPE") == "1"
+        if laser_io or dit_rope:
+            from dit_io import install_io
+            install_io(self.transformer, laser_io, dit_rope)
         count = 0
         for block in self.transformer.blocks:
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):

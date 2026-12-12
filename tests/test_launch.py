@@ -30,6 +30,8 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_PREFETCH"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "4" if devices >= 2 else "1")
                     self.assertEqual(os.environ["H3_CHAIN"], "1" if devices >= 2 else "0")
+                    for key in ("H3_LASER_IO", "H3_DIT_ROPE"):
+                        self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE"], "1")
                     self.assertNotIn("--request-batch-max-wait-ms", command)
                     self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
@@ -63,6 +65,7 @@ class Launcher(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]):
                 launch.main()
                 self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"), expected)
+                self.assertEqual(os.environ["H3_LASER_IO"], "0")
 
     def test_quota(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=2), \
@@ -79,7 +82,7 @@ class Launcher(unittest.TestCase):
             self.assertIn("--max-num-seqs 2 --request-batch-max-wait-ms 35", log.call_args.args[0])
         for env in ({"H3_WAVE":"3"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
                     {"H3_REDUCE_CHUNKS":"5"}, {"H3_PAIR_TEXT":"bad"}, {"H3_CHAIN":"-1"},
-                    {"H3_NZ":"0","H3_REDUCE_CHUNKS":"2"}):
+                    {"H3_NZ":"0","H3_REDUCE_CHUNKS":"2"}, {"H3_LASER_IO":"9"}, {"H3_DIT_ROPE":"bad"}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit):
                 launch.main()

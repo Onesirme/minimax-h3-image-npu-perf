@@ -8,7 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**实验分支 `v0.6`** 基于 `v0.5`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单请求与双请求实测](experiments/v06/README.md)包含投影分块、跨层融合和关闭合批的对照。另见 [10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。平台并发度和正式成绩未确认。
+**版本 `v0.7`** 基于 `v0.6`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。公开 4K 样例单请求均值 14.80 秒，尚未测本版的正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -40,6 +40,18 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 2. **文本编码器分层放置**。在 TP2 下，插件在原生解码层构造时将前 10 层分片直接分配到 CPU。沿用上游权重加载器完成切分、融合参数装载与完整性检查。首次放置时包装这些层，每次调用只将当前层参数和缓冲区原样送往计算设备，通过 `torch.func.functional_call` 运行原层。其余层保留在 NPU。主机层只参与文本编码，六次 DiT 前向无需反复搬运这些层。未增加每请求从磁盘重读权重的路径。
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
+
+### v0.7 Attention 与 DiT
+
+- **Attention 数据布局**。在 vLLM-Omni 确认使用 Laser 前缀路径后，沿用框架解析的 KV 有效长度。用 Triton 将每个头的 64 行一起缩放、转换为 BNSD 布局并补零。Q 保留全部行，K、V 只读有效前缀。继续调用容器内 MindIE-SD 的稠密 Laser 算子，沿用输入除以 256、缩放系数乘以 65536 和 V 的 FP16 工作格式。对连续 BF16 输出，一次完成裁剪、转回 BSND 及乘以 256。
+- **DiT 投影与旋转**。TP2 单图 QKV 的本地 BF16 无偏置投影按行切成两块，直接写进同一输出张量。保留原生 NPU RMSNorm。每个 Triton 程序负责一个 token 的 28 个头，使用原始 BF16 位置表，以 FP32 旋转前 96 维，最后 32 维原样复制。MLP 第一层保留整块计算。
+- **适用范围**。仅 TP2 且 `H3_NZ=1` 时默认启用。处理 28 头、头宽 128 的图像主干，短序列或不匹配的布局走原路径。需要容器中的 Triton-Ascend、torch_npu 和兼容的 MindIE-SD。首次使用需编译内核，测试报告单列预热时间。
+
+设置 `H3_LASER_IO=0` 恢复原生 Attention 前后处理，设置 `H3_DIT_ROPE=0` 恢复原生 QKV 投影及旋转。两项同时关闭可复测 v0.6 的默认路径。
+
+```bash
+H3_LASER_IO=0 H3_DIT_ROPE=0 bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image
+```
 
 ### v0.6 双 die 投影与跨层融合
 
@@ -192,7 +204,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
 | `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
-| `experiments/` | v0.4 至 v0.6 公开样例实验、复现命令及测试状态 |
+| `experiments/` | v0.4 至 v0.7 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
 
