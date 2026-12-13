@@ -41,6 +41,14 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
 
+### v0.8 单图计算优化
+
+[单图阶段计时与分项实验](experiments/v08/single/README.md)记录了 101ac58 上的 4K 单图瓶颈、AI Core 采样和后续改动。两个样例、三轮无探针运行的单图均值为 14.282 秒。没有新增版本。
+
+- `H3_QKV_PIPE=1` 使用四块本地 BF16 QKV 投影，独立 NPU 流对完成的行做 Q/K RMSNorm 和 RoPE。投影、写回与流间等待保持原始行顺序，Attention 读取前等待全部行就绪。只在单图调度、TP2、NZ 和 DiT 旋转优化启用时默认打开。
+- `H3_GATE_PAD=1` 对门控残差、RMSNorm 和调制使用 5376 维紧凑读写。保留 BF16 残差舍入，只将平方项补到原 8192 维以保持 FP32 归约顺序。需要 Triton-Ascend 的 `insert_slice`。只在单图调度、TP2、NZ 和跨层融合启用时默认打开。
+- 两个开关都可以单独设置为 0。对照原版 v0.8 可执行 `H3_GATE_PAD=0 H3_QKV_PIPE=0 bash start.sh --model-dir /workspace/model_weights/MiniMax-H3-Image`。下文 v0.7 的两块 QKV 描述适用于未打开流水线的路径。
+
 ### v0.8 单图权重放置
 
 双 die 逐张推理默认使用 `H3_HOST_LAYERS=0 H3_VISION_HOST=1`。文本编码器不再逐请求搬运解码层权重。Qwen3-VL 输入视觉塔的 Transformer 块、merger 和 DeepStack merger 在 CPU 完整加载并校验。纯文生图不会调用这些模块。输入含图像时，进入对应模块才传输权重并调用原始计算。首个 patch embedding、位置组件、文生图 DiT 和 VAE 保留在 NPU。视觉输入路径只做了合成模块回归，本轮 A3 性能测试限定纯文生图。

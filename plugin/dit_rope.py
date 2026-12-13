@@ -24,8 +24,11 @@ def _rotate(X, Table, Y, HEADS: tl.constexpr, TILE: tl.constexpr):
     tl.store(Y + tail, tl.load(X + tail))
 
 
-def rotate(x, table, tile=28):
+def rotate_into(x, table, out, tile=28):
     tokens, heads, _ = x.shape
-    out = torch.empty_like(x)
     _rotate[(tokens * (heads // tile),)](x, table, out, heads, tile)
     return out
+
+
+def rotate(x, table, tile=28):
+    return rotate_into(x, table, torch.empty_like(x), tile)
