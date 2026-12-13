@@ -1,6 +1,10 @@
 """Fast JSON for the Omni image generation builder only."""
-from functools import wraps
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial, wraps
 import os
+from pathlib import Path
+from time import perf_counter
 
 from starlette.responses import Response
 
@@ -44,6 +48,43 @@ def serialize(response, model, image):
         return response
 
 
+def _workers():
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    if cpus <= 2:
+        return 1
+    # A pod may have a tighter CFS quota than its allowed CPU mask.
+    root = Path("/sys/fs/cgroup")
+    try:
+        if (root / "cpu.max").exists():
+            quota, period = (root / "cpu.max").read_text().split()
+        else:
+            quota = (root / "cpu/cpu.cfs_quota_us").read_text()
+            period = (root / "cpu/cpu.cfs_period_us").read_text()
+        if quota != "max" and 0 < int(quota) <= 2 * int(period):
+            return 1
+    except (OSError, ValueError):
+        pass
+    return 2
+
+
+class _Postprocess(Response):
+    """Defer the synchronous Omni response builder until ASGI can await it."""
+
+    def __init__(self, pool, render_image):
+        super().__init__()
+        self.pool = pool
+        self.render_image = render_image
+
+    async def __call__(self, scope, receive, send):
+        render_image, self.render_image = self.render_image, None
+        response = await asyncio.get_running_loop().run_in_executor(self.pool, render_image)
+        del render_image
+        response.raw_headers.extend(h for h in self.raw_headers if h[0] != b"content-length")
+        if self.background is not None:
+            response.background = self.background
+        await response(scope, receive, send)
+
+
 def install(server):
     # The builder is used only by POST /v1/images/generations. The shared
     # _image_json_response helper also serves edits, so leave it untouched.
@@ -51,15 +92,34 @@ def install(server):
     if not build or getattr(build, "_h3_fast_json", False):
         return
 
-    @wraps(build)
-    def wrapped(*args, **kwargs):
+    pool = None
+    if os.getenv("H3_ASYNC_POSTPROC") == "1":
+        workers = _workers()
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-post")
+        print(f"[H3] async_postproc workers={workers}", flush=True)
+
+    def render(*args, **kwargs):
         result = build(*args, **kwargs)
         if os.getenv("H3_FAST_JSON") != "1":
             return result
+        start = perf_counter()
         encoded = serialize(result, server.ImageGenerationResponse, server.ImageData)
         if encoded is not result:
-            print(f"[H3] fast_json images={len(result.data)} bytes={len(encoded.body)}", flush=True)
+            print(f"[H3] fast_json images={len(result.data)} bytes={len(encoded.body)} "
+                  f"json_ms={(perf_counter()-start)*1000:.3f}", flush=True)
         return encoded
+
+    def render_response(*args, **kwargs):
+        # The stock JSON helper passes already encoded responses through.
+        return server._image_json_response(render(*args, **kwargs))
+
+    @wraps(build)
+    def wrapped(*args, **kwargs):
+        request = kwargs.get("request")
+        if (pool is not None and getattr(request, "response_format", None) == "b64_json"
+                and (request.output_format or "png") == "png"):
+            return _Postprocess(pool, partial(render_response, *args, **kwargs))
+        return render(*args, **kwargs)
 
     wrapped._h3_fast_json = True
     server._build_image_generation_response = wrapped

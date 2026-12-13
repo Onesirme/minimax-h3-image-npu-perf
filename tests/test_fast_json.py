@@ -1,5 +1,7 @@
 """CPU tests for the generation-only serializer, using Omni's actual response models."""
+import asyncio
 import base64
+import threading
 import io
 import json
 import os
@@ -106,6 +108,66 @@ class FastJSON(unittest.TestCase):
                 patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                 patch.object(sys, "stderr"), self.assertRaises(SystemExit):
             launch.main()
+
+    def test_worker_bound(self):
+        for count, expected in ((1, 1), (2, 1), (3, 2), (32, 2)):
+            with patch.object(os, "sched_getaffinity", return_value=set(range(count))), (
+                    patch.object(Path, "read_text", side_effect=OSError)):
+                self.assertEqual(fast_json._workers(), expected)
+        with patch.object(os, "sched_getaffinity", return_value=set(range(8))), (
+                patch.object(Path, "exists", return_value=True)), (
+                patch.object(Path, "read_text", return_value="200000 100000")):
+            self.assertEqual(fast_json._workers(), 1)
+
+    @patch.dict(os.environ, H3_ASYNC_POSTPROC="1", H3_FAST_JSON="1", H3_DIRECT_PNG="1")
+    def test_async_generation(self):
+        import direct_png
+        import torch
+
+        threads = set()
+        loop_thread = threading.get_ident()
+        server = SimpleNamespace(ImageGenerationResponse=self.model, ImageData=self.item,
+                                 _image_json_response=lambda r: r,
+                                 encode_image_base64_with_compression=lambda image: "native")
+        def build(request, images):
+            threads.add(threading.get_ident())
+            value = server.encode_image_base64_with_compression(images[0])
+            return self.model(created=123, data=[self.item(b64_json=value)], size="19x13",
+                              output_format="png", metrics=self.result.metrics)
+        server._build_image_generation_response = build
+        pipeline = SimpleNamespace(get_minimax_h3_image_post_process_func=lambda cfg:
+                                   lambda images, output_type: images.numpy())
+        direct_png.install(pipeline, server)
+        post = pipeline.get_minimax_h3_image_post_process_func(None)
+        frames = torch.tensor([11, 22, 33], dtype=torch.uint8).expand(1, 13, 19, 3).contiguous()
+        with patch.object(os, "sched_getaffinity", return_value={0}):
+            fast_json.install(server)
+        request = SimpleNamespace(response_format="b64_json", output_format="png")
+        responses = [server._build_image_generation_response(request=request, images=post(frames))
+                     for _ in range(5)]
+        self.assertFalse(threads)
+        self.addCleanup(responses[0].pool.shutdown)
+
+        async def check(response):
+            messages = []
+            async def send(event):
+                messages.append(event)
+            await response({"type": "http"}, None, send)
+            body = messages[1]["body"]
+            self.assertEqual(int(dict(messages[0]["headers"])[b"content-length"]), len(body))
+            obj = json.loads(body)
+            expected = self.result.model_dump(mode="json")
+            raw = base64.b64decode(obj["data"][0]["b64_json"], validate=True)
+            with Image.open(io.BytesIO(raw)) as decoded:
+                self.assertEqual(decoded.tobytes(), self.image.tobytes())
+            expected["data"][0]["b64_json"] = obj["data"][0]["b64_json"]
+            self.assertEqual(obj, expected)
+
+        async def run():
+            await asyncio.gather(*(check(response) for response in responses))
+        asyncio.run(run())
+        self.assertNotIn(loop_thread, threads)
+        self.assertEqual(len(threads), 1)
 
     def test_4k_serialization(self):
         if os.getenv("H3_TEST_4K") != "1":

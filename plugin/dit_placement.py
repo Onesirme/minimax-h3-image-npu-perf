@@ -18,17 +18,23 @@ class StepTable:
         self.layers = layers
         self.cache, self.digest, self.vote = cache, digest, vote
         self.entries = {}
-        self.warm = {}
+        self.warm = {}  # No retained device parameters, including during prefill.
+        self.released_bytes = 0
         self.hits = self.misses = 0
         self.current = self.embedding = self.signature = None
         self.used = 0
-        # Keep the loaded device shards only for the first real schedule.
         # Versioned CPU masters also work when vLLM loaded inference tensors.
         with torch.inference_mode(False), torch.no_grad():
-            for name, layer in layers.items():
-                self.warm[name] = {k: v.detach() for k, v in layer.named_parameters()}
-                for k, v in self.warm[name].items():
-                    setattr(layer, k, torch.nn.Parameter(v.to("cpu", copy=True), requires_grad=False))
+            for layer in layers.values():
+                # Keep only names across replacements. A named_parameters iterator
+                # can retain the parameters it has visited until it is exhausted.
+                for key in tuple(k for k, _ in layer.named_parameters()):
+                    old = getattr(layer, key)
+                    host = old.detach().to("cpu", copy=True)
+                    setattr(layer, key, torch.nn.Parameter(host, requires_grad=False))
+                    if old.device.type == "npu":
+                        self.released_bytes += old.nbytes
+                    del old
 
     def prepare(self, embedding):
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
@@ -36,8 +42,6 @@ class StepTable:
         self.current = self.embedding = None
         signature = tuple(self.cache._signature(m) for m in self.layers.values())
         if signature != self.signature:
-            if self.signature is not None:
-                self.warm.clear()
             self.entries.clear()
             self.used = 0
             self.signature = signature
@@ -50,9 +54,7 @@ class StepTable:
             x = torch.nn.functional.silu(embedding).to(torch.bfloat16)
             rows = {}
             for name, layer in self.layers.items():
-                tensors = self.warm.get(name)
-                if tensors is None:
-                    tensors = {k: p.to(embedding.device) for k, p in layer.named_parameters()}
+                tensors = {k: p.to(embedding.device) for k, p in layer.named_parameters()}
                 y, _ = torch.func.functional_call(layer, tensors, (x,), strict=True)
                 rows[name] = y.detach().clone()
                 del tensors
@@ -79,9 +81,8 @@ class StepTable:
 
     def finish(self):
         self.current = self.embedding = None
-        if self.warm:
-            size = sum(t.nbytes for params in self.warm.values() for t in params.values())
-            self.warm.clear()
+        if self.released_bytes:
+            size, self.released_bytes = self.released_bytes, 0
             torch.npu.synchronize()
             torch.npu.empty_cache()
             print(f"[H3] AdaLN released {size / 2**30:.4f} GiB/rank", flush=True)
