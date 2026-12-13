@@ -69,6 +69,14 @@ class FastJSON(unittest.TestCase):
             with Image.open(io.BytesIO(payload)) as decoded:
                 self.assertEqual(decoded.convert("RGB").tobytes(), self.image.tobytes())
 
+        for value in ('a"bc', "ab\\c", "ab\nc", "ab c", "a=bc", "ab!c", "QQ="):
+            with self.subTest(b64_json=value):
+                self.result.data[0].b64_json = value
+                expected = self.result.model_dump(mode="json")
+                resp = self.invoke()
+                self.assertIsInstance(resp, Response)
+                self.assertEqual(json.loads(resp.body), expected)
+
     def test_fallback(self):
         self.assertIs(self.invoke("0"), self.result)
         for model in (self.result, self.result.data[0]):
@@ -78,9 +86,10 @@ class FastJSON(unittest.TestCase):
         item.url = "https://example.invalid/"
         self.assertIs(self.invoke(), self.result)
         item.url = None
-        for bad in (None, "", "非abc", 'a"bc', "ab\\c", "ab\nc", "ab c", "a=bc", "ab!c", "QQ="):
-            item.b64_json = bad
-            self.assertIs(self.invoke(), self.result)
+        for bad in (None, "", "非abc"):
+            with self.subTest(b64_json=bad):
+                item.b64_json = bad
+                self.assertIs(self.invoke(), self.result)
         self.result.data = []
         self.assertIs(self.invoke(), self.result)
         self.result = Response(b"file")

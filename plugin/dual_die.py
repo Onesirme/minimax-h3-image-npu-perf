@@ -83,6 +83,9 @@ def ensure_layout(self):
                 # Retain the Parameter object and its vLLM shard metadata.
                 w.data = torch_npu.npu_format_cast(w.data, 29)
                 count += 1
+        if os.getenv("H3_VAE_FUSION") == "1" and not torch.is_grad_enabled():
+            from vae_fusion import install_vae_fusion
+            install_vae_fusion(self.vae)
         if os.getenv("H3_ADALN_HOST") == "1":
             from dit_placement import install_table
             self._h3_table = install_table(self.transformer)
@@ -193,6 +196,10 @@ def tp2_tiles(vae, chunk, batch=1):
         if (world != 2 or len(tiles) < 2 or hasattr(fn, "map")
                 or getattr(fn, "__name__", None) != "_decode_tile" or torch.is_grad_enabled()):
             return native(tiles, fn, group)
+        # With DiT NZ disabled the pipeline does not call ensure_layout.
+        if os.getenv("H3_VAE_FUSION") == "1" and os.getenv("H3_NZ") != "1" and hasattr(fn, "__self__"):
+            from vae_fusion import install_vae_fusion
+            install_vae_fusion(fn.__self__)
         with split_linear_decode(vae, tiles, fn, chunk, batch) as (decode, active_batch):
             return transfer(tiles, decode, group, rank, active_batch)
 

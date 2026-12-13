@@ -1,10 +1,7 @@
 """Fast JSON for the Omni image generation builder only."""
-from binascii import Error
-from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import os
 
-import pybase64
 from starlette.responses import Response
 
 try:
@@ -15,8 +12,6 @@ except ImportError:
 
 _RESPONSE = {"created", "data", "output_format", "size", "cot_output", "metrics", "usage"}
 _IMAGE = {"b64_json", "url", "revised_prompt"}
-_BLOCK = 1 << 20  # whole Base64 quartets
-_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="h3-b64")
 
 
 def _known(obj, model, allowed):
@@ -24,24 +19,8 @@ def _known(obj, model, allowed):
             and model.model_fields.keys() <= allowed and vars(obj).keys() <= allowed)
 
 
-def _valid_block(block):
-    try:
-        pybase64.b64decode(block, validate=True)
-    except (Error, ValueError):
-        return False
-    return True
-
-
 def _valid(value):
-    if type(value) is not str or not value or not value.isascii() or len(value) % 4:
-        return False
-    if len(value) <= _BLOCK:
-        return _valid_block(value)
-    # Padding is legal only in the final quartet of the entire string.
-    if any(value[end - 1] == "=" for end in range(_BLOCK, len(value), _BLOCK)):
-        return False
-    raw = memoryview(value.encode("ascii"))
-    return all(_pool.map(_valid_block, (raw[i:i + _BLOCK] for i in range(0, len(raw), _BLOCK))))
+    return type(value) is str and bool(value) and value.isascii()
 
 
 def serialize(response, model, image):

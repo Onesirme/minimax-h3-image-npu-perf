@@ -76,8 +76,8 @@ def main():
             p.error("H3_TILE_BATCH must be in [1,32]")
         for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
-                    "H3_QKV_PIPE", "H3_GATE_PAD", "H3_ADALN_HOST", "H3_REPLICATE",
-                    "H3_VAE_SPLIT_LINEAR", "H3_FAST_JSON"):
+                    "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP", "H3_ADALN_HOST", "H3_REPLICATE",
+                    "H3_VAE_SPLIT_LINEAR", "H3_VAE_FUSION", "H3_FAST_JSON"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
@@ -107,11 +107,20 @@ def main():
     os.environ["H3_DIT_ROPE"] = os.getenv("H3_DIT_ROPE", "1") if can_chunk else "0"
     for key, dependency in (("H3_QKV_PIPE", "H3_DIT_ROPE"), ("H3_GATE_PAD", "H3_CHAIN")):
         os.environ[key] = os.getenv(key, "1") if wave == 1 and os.environ[dependency] == "1" else "0"
+    fuse = use_laser and os.environ["H3_QKV_PIPE"] == os.environ["H3_DIT_ROPE"] == "1"
+    os.environ["H3_QKV_PACK_FUSE"] = os.getenv("H3_QKV_PACK_FUSE", "1") if fuse else "0"
+    os.environ["H3_GATE_OVERLAP"] = (
+        os.getenv("H3_GATE_OVERLAP", "1")
+        if n == 2 and chunks >= 2 and os.environ["H3_GATE_PAD"] == "1"
+        and os.environ["H3_CHAIN"] == "1" else "0"
+    )
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
     for key in ("H3_ADALN_HOST", "H3_REPLICATE"):
         os.environ[key] = os.getenv(key, "0") if wave == 1 and can_chunk else "0"
     os.environ["H3_TILE_BATCH"] = str(min(batch, chunk) if n == 2 and chunk else 1)
     os.environ["H3_VAE_SPLIT_LINEAR"] = os.getenv("H3_VAE_SPLIT_LINEAR", "1") if n == 2 else "0"
+    fusion_default = "1" if os.getenv("H3_VAE_SPLIT_LINEAR", "1") == "1" else "0"
+    os.environ["H3_VAE_FUSION"] = os.getenv("H3_VAE_FUSION", fusion_default) if n == 2 else "0"
     os.environ["H3_FAST_JSON"] = os.getenv("H3_FAST_JSON", "1") if n == 2 else "0"
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "plugin"), os.getenv("PYTHONPATH"))))
     if os.getenv("VLLM_PLUGINS") is not None:

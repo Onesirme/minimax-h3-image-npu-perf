@@ -29,6 +29,10 @@ def _gate(R, G, B, W, H, S, I, O, Y, rs, gs, bs, hs, ss, is_, EPS: tl.constexpr)
 def padded_norm(r, g, b, w, h, s, i, eps):
     o = torch.empty_like(r)
     y = torch.empty_like(r)
+    return padded_norm_into(r, g, b, w, h, s, i, eps, o, y)
+
+
+def padded_norm_into(r, g, b, w, h, s, i, eps, o, y):
     _gate[(r.shape[0],)](
         r,
         g,

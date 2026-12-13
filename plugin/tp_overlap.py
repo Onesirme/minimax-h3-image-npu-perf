@@ -1,5 +1,8 @@
 """Chunked TP2 output projections on unquantized BF16 weights."""
+from contextvars import ContextVar
 from functools import wraps
+
+import os
 
 import torch
 import torch.distributed as dist
@@ -20,6 +23,40 @@ def project_chunks(x, weight, reduce_async, chunks):
     return out
 
 
+consumer = ContextVar("h3_gate_consumer", default=None)
+
+
+def gate_enabled():
+    return (all(os.getenv(k) == "1" for k in ("H3_GATE_OVERLAP", "H3_GATE_PAD", "H3_CHAIN"))
+            and int(os.getenv("H3_REDUCE_CHUNKS", "1")) >= 2)
+
+
+def project_gated(x, weight, reduce_async, chunks, args, side):
+    from gate_pad import padded_norm_into
+
+    r, g, w, shift, scale, idx, eps = args
+    size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
+    buf, o, y = (torch.empty_like(r) for _ in range(3))
+    buf.record_stream(side)
+    main = torch.npu.current_stream()
+    pending = []
+    side.wait_stream(main)
+    try:
+        for start in range(0, len(x), size):
+            sl = slice(start, start + size)
+            torch.mm(x[sl], weight.t(), out=buf[sl])
+            pending.append(reduce_async(buf[sl]))
+            with torch.npu.stream(side):
+                pending[-1].wait()
+                padded_norm_into(r[sl], g, buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
+    except BaseException:
+        side.synchronize()
+        raise
+    finally:
+        main.wait_stream(side)
+    return o, y
+
+
 def enable_overlap(pipeline, chunks):
     from vllm.distributed import get_tp_group
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -30,7 +67,10 @@ def enable_overlap(pipeline, chunks):
     if dist.get_world_size(group) != 2:
         raise RuntimeError("H3_REDUCE_CHUNKS requires TP2")
 
-    def wrap(layer):
+    gated = gate_enabled() and chunks >= 2
+    seen = set()
+
+    def wrap(layer, name):
         native = layer.forward
 
         @wraps(native)
@@ -45,6 +85,17 @@ def enable_overlap(pipeline, chunks):
             if not getattr(pipeline, "_h3_chunk_seen", False):
                 print(f"[H3] async TP2 all_reduce chunks={chunks} rows={x.shape[0]}", flush=True)
                 pipeline._h3_chunk_seen = True
+            ctx = consumer.get() if gated else None
+            if ctx is not None and ctx[0] is layer and layer.weight.shape == (5376, x.shape[1]):
+                args = ctx[1]()
+                if args is not None and len(args[0]) == len(x):
+                    pair = project_gated(x, layer.weight,
+                                         lambda z: dist.all_reduce(z, group=group, async_op=True),
+                                         chunks, args, ctx[2])
+                    if name not in seen:
+                        print(f"[H3] gate_overlap {name} chunks={chunks} rows={len(x)}", flush=True)
+                        seen.add(name)
+                    return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
                                lambda z: dist.all_reduce(z, group=group, async_op=True), chunks)
             return (y, None) if layer.return_bias else y
@@ -52,6 +103,6 @@ def enable_overlap(pipeline, chunks):
         layer.forward = run
 
     for block in pipeline.transformer.blocks:
-        wrap(block.attn.out_proj)
-        wrap(block.mlp.fc2)
+        wrap(block.attn.out_proj, "out_proj")
+        wrap(block.mlp.fc2, "fc2")
     pipeline._h3_chunked = True

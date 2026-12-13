@@ -147,15 +147,25 @@ env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_PREFETCH=0 H3_HOST_LAYERS=20 H3_LASER=0 H3
 
 默认最多使用两个可见逻辑设备。`H3_DEVICES` 或 `--devices` 可指定 1、2、4、8，但不能超过可见数量。`H3_HOST_LAYERS` 仅在 TP2 时允许设置为 0 至 50，调大可降低 NPU 权重占用，同时增加主机内存与传输量。0 关闭分层。`H3_ROWS=0` 恢复官方拼图，可在同一设备布局下单独对照。`PYTORCH_NPU_ALLOC_CONF` 默认 `expandable_segments:True`，保留外部设定。插件仅作用于本次服务进程及子进程。
 
+### TP2 门控计算重叠
+
+TP2 默认启用 `H3_GATE_OVERLAP=1`。当 `H3_REDUCE_CHUNKS` 至少为 2 且 `H3_GATE_PAD=1`、`H3_CHAIN=1` 时，独立 NPU 流在各分块完成 AllReduce 后执行门控残差、RMSNorm 和调制，与后续分块的投影重叠。设置 `H3_GATE_OVERLAP=0` 可关闭。
+
 ### TP2 VAE 分批线性计算
 
-TP2 默认设置 `H3_VAE_SPLIT_LINEAR=1`。在 `H3_TILE_CHUNK=32`、`H3_TILE_BATCH=8` 时，VAE 每批最多解码 32 块，`_ViT2dDecoder` 内的线性层仍按原生的 8 块一组计算，尾组按实际块数处理。设为 `0` 可关闭。默认配置下，输入或解码器不满足条件时回退到原生 8 块路径。其他分块配置沿用原有逻辑。
+TP2 默认启用 `H3_VAE_SPLIT_LINEAR=1`。在 `H3_TILE_CHUNK=32`、`H3_TILE_BATCH=8` 时，VAE 每批最多解码 32 块，尾批为 28 或 29 块。关闭融合后，全部线性层按 8 块分组。关闭分批后，默认恢复原生 8 块解码。
+
+TP2 默认随分批启用 `H3_VAE_FUSION=1`。NPU BF16 无梯度解码使用 FP32 RMSNorm、QK 归一化与二维 RoPE 融合，并将 98 个线性层的权重转为 NZ 格式。输入、FF w1 和输出整批计算，QKV、注意力输出和 FF w2 按 8 块分组。
 
 启用 `H3_ADALN_HOST=1` 后，对两张公开 4K 样图进行 C=1 ABAB 测试，开关两组的 RGB 逐位一致（0 像素差异）。客户端平均耗时从 14.091 秒/图降至 13.820 秒/图（−270.5 ms/图），请求 HBM 峰值增加 2 MiB。
 
+### TP2 QKV 打包
+
+TP2 使用 LASER 且 `H3_QKV_PIPE=1`、`H3_DIT_ROPE=1` 时默认启用 `H3_QKV_PACK_FUSE=1`，在投影流水线内完成 RoPE 和 LASER 输入打包。以 FP32 为参照，`H3_LASER=1` 的平均误差为 `mean_err=1.77e-5`，原生 BF16 FA 为 `mean_err=2.30e-5`。
+
 ### 图片生成接口的 JSON 序列化
 
-TP2 默认启用 `H3_FAST_JSON=1`，仅处理 `POST /v1/images/generations` 的标准 Base64 图片响应。保留原始图片字节和全部元数据。字段未知、Base64 校验失败或返回文件流时沿用原生路径。设置 `H3_FAST_JSON=0` 可关闭。
+TP2 默认启用 `H3_FAST_JSON=1`，使用 orjson，仅处理 `POST /v1/images/generations` 的标准 Base64 图片响应。保留原始图片字节和全部元数据。字段未知、Base64 校验失败或返回文件流时沿用原生路径。设置 `H3_FAST_JSON=0` 可关闭。
 
 ## 验证记录
 
