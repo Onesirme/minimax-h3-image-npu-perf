@@ -1,4 +1,5 @@
 """R24b dense BF16 QKV pack. Execute under the exclusive coord bench lock."""
+import gc
 import json
 import math
 import os
@@ -145,6 +146,9 @@ def run(requests):
         del outputs
         if b == 3 and mode:
             print(f'latency_ms={after:.9f}', flush=True)
+    # The mock owns a projection closure that refers back to the mock.
+    # Do not let its previous shape's weight be collected in the next timer.
+    del attn._h3_qkv_pack
 
 
 if __name__ == '__main__':
@@ -157,6 +161,7 @@ if __name__ == '__main__':
     emit(aic=r24.load().cores(), aiv=prod.load().aiv())
     pressure = torch.empty(45 << 30, device='npu', dtype=torch.uint8)
     for case in CASES:
+        gc.collect()
         run(case)
         N.synchronize()
         N.empty_cache()
