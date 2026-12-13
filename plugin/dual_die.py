@@ -81,6 +81,16 @@ def ensure_layout(self):
                 # Retain the Parameter object and its vLLM shard metadata.
                 w.data = torch_npu.npu_format_cast(w.data, 29)
                 count += 1
+        if os.getenv("H3_ADALN_HOST") == "1":
+            from dit_placement import install_table
+            self._h3_table = install_table(self.transformer)
+        if os.getenv("H3_REPLICATE") == "1":
+            from dit_placement import replicate_small
+            replicate_small(self.transformer)
+        if getattr(self, "_h3_table", None) is not None:
+            from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import minimax_h3_image_run_sigmas
+            self._h3_table.prefill(self.transformer.time_embedder, minimax_h3_image_run_sigmas(self.pdd_sigmas),
+                                   self.device)
         self._h3_nz_ready = True
         print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
 
@@ -94,7 +104,11 @@ def prepare_dit_layout(pipeline):
     @wraps(original)
     def denoise(self, *args, **kwargs):
         ensure_layout(self)
-        return original(self, *args, **kwargs)
+        result = original(self, *args, **kwargs)
+        table = getattr(self, "_h3_table", None)
+        if table is not None:
+            table.finish()
+        return result
     denoise._h3_nz = True
     pipeline._denoise = denoise
 

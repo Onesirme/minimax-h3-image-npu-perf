@@ -12,6 +12,16 @@ import launch
 
 
 class Launcher(unittest.TestCase):
+    def test_placement_flags(self):
+        for env, expected in [({}, "1"), ({"H3_WAVE": "2"}, "0"),
+                              ({"H3_NZ": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")]:
+            env.update(H3_ADALN_HOST="1", H3_REPLICATE="1")
+            with patch.dict(os.environ, env, clear=True), patch.object(launch, "visible_count", return_value=2), \
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"]):
+                launch.main()
+                for flag in ("H3_ADALN_HOST", "H3_REPLICATE"):
+                    self.assertEqual(os.environ[flag], expected)
+
     def test_command(self):
         with tempfile.TemporaryDirectory(prefix="model with spaces ") as name:
             (Path(name) / "model_index.json").write_text('{"_class_name":"MiniMaxH3ImagePipeline"}')
@@ -34,6 +44,8 @@ class Launcher(unittest.TestCase):
                     for key in ("H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE", "H3_GATE_PAD"):
                         self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE"], "1")
+                    for flag in ("H3_ADALN_HOST", "H3_REPLICATE"):
+                        self.assertEqual(os.environ[flag], "0")
                     self.assertNotIn("--request-batch-max-wait-ms", command)
                     self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
                                      "ascend_laser_attention" if devices >= 2 else None)
