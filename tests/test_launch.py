@@ -175,7 +175,7 @@ class Launcher(unittest.TestCase):
                 self.assertEqual("".join(os.environ["H3_" + k] for k in names), expected)
 
     def test_chunk_choices(self):
-        for count in (1, 2, 3, 4, 6, 8):
+        for count in (1, 2, 3, 4, 6, 8, 12):
             with patch.dict(os.environ, {"H3_REDUCE_CHUNKS": str(count)}, clear=True), (
                     patch.object(sys, "argv", ["launch.py", "--dry-run"])), patch("builtins.print"):
                 launch.main()

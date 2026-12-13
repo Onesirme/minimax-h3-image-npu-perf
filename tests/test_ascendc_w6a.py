@@ -1,4 +1,5 @@
 """CPU-only tests for the optional native dispatch."""
+from ctypes import c_float
 import os
 import sys
 import unittest
@@ -62,17 +63,29 @@ class DispatchTest(unittest.TestCase):
         for dtype, step, rows in ((torch.int32, 1, 4132), (torch.int64, 2, 98304)):
             ts[6].dtype = dtype
             self.assertTrue(rt.run("gate", ts, rows, step, 0))
-            args = self.lib.gate.call_args.args
-            self.assertEqual((args[0], args[1].value), (40, 12345))
+            args = self.lib.queued_gate.call_args.args
+            self.assertEqual(args[:2], (40, ts))
             self.assertEqual(args[-6:], (rows, step, 0, 32256, 32256, 32256))
 
-    def test_pack_binds_current_stream_each_time(self):
+    def test_pack_passes_tensor_owners_to_queue(self):
         ts = self.tensors(7)
         ts[-1].dtype = torch.float16
-        for ptr in (12345, 67890):
-            self.stream.npu_stream = ptr
-            self.assertTrue(rt.run("pack", ts, 0, 4352, 16528, 16504, 16640, 0))
-            self.assertEqual(self.lib.pack.call_args.args[1].value, ptr)
+        for start in (0, 4352):
+            args = (start, 4352, 16528, 16504, 16640)
+            eps = c_float(1e-6)
+            self.assertTrue(rt.run("pack", ts, *args, eps))
+            self.lib.queued_pack.assert_called_with(40, ts, *args, eps.value)
+        self.current.assert_not_called()
+        self.lib.pack.assert_not_called()
+        for t in ts:
+            t.data_ptr.assert_not_called()
+
+    def test_queued_unpack(self):
+        os.environ["H3_ASCENDC_UNPACK"] = "1"
+        ts = self.tensors(2)
+        self.assertTrue(rt.run("unpack", ts, 16528, 16640))
+        self.lib.queued_unpack.assert_called_once_with(40, ts, 16528, 16640)
+        self.lib.unpack.assert_not_called()
 
     def test_ineligible_inputs(self):
         os.environ["H3_ASCENDC_GATE"] = "1"

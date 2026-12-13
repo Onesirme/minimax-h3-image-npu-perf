@@ -265,7 +265,7 @@ def hits():
 
 
 def main():
-    assert os.sched_getaffinity(0) == {0} and "TASK_QUEUE_ENABLE" not in os.environ
+    assert os.sched_getaffinity(0) == {0} and os.getenv("TASK_QUEUE_ENABLE", "1") == "1"
     bodies, pads = payloads()
     assert REF.is_file() and SOLO_REF.is_file()
     with socket.socket() as sock:

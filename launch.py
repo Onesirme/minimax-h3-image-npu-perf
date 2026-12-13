@@ -88,8 +88,8 @@ def main():
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         os.environ["H3_PAD_256"] = os.getenv("H3_PAD_256", "1") if can_chunk else "0"
         chunks = int(os.getenv("H3_REDUCE_CHUNKS", "8" if can_chunk else "1"))
-        if chunks not in (1, 2, 3, 4, 6, 8) or (chunks > 1 and not can_chunk):
-            p.error("H3_REDUCE_CHUNKS must be 1,2,3,4,6,8, and chunking requires TP2 and H3_NZ=1")
+        if chunks not in (1, 2, 3, 4, 6, 8, 12) or (chunks > 1 and not can_chunk):
+            p.error("H3_REDUCE_CHUNKS must be 1,2,3,4,6,8,12, and chunking requires TP2 and H3_NZ=1")
         os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
         os.environ["H3_CHAIN"] = os.getenv("H3_CHAIN", "1") if can_chunk else "0"
         if wave not in (1, 2, 3, 4, 5) or (wave >= 2 and n != 2) or not 0 <= wait <= 500:

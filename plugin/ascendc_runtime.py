@@ -1,5 +1,7 @@
 """Optional AscendC launchers. Only the launcher builds the shared object."""
-import ctypes as C
+import importlib.util
+import sysconfig
+from ctypes import c_float
 import fcntl
 import hashlib
 import os
@@ -27,13 +29,20 @@ def load(build=False):
             raise FileNotFoundError(compiler)
         src = Path(__file__).with_name("ascendc_ops.cpp")
         version = (root / "aarch64-linux/ascend_toolkit_install.info").read_bytes()
-        key = hashlib.sha256(src.read_bytes() + version).hexdigest()
+        bridge = src.with_name("ascendc_queue.cpp")
+        torch = Path(importlib.util.find_spec("torch").origin).parent
+        npu = Path(importlib.util.find_spec("torch_npu").origin).parent
+        abi = (sysconfig.get_config_var("SOABI"), str(torch), str(npu),
+               (torch / "lib/libtorch_cpu.so").stat().st_mtime_ns,
+               (npu / "lib/libtorch_npu.so").stat().st_mtime_ns)
+        key = hashlib.sha256(src.read_bytes() + bridge.read_bytes() + version + repr(abi).encode()).hexdigest()
         cache = Path(os.getenv("H3_ASCENDC_CACHE") or "/tmp/h3_ascendc_cache")
-        so = cache / (key + ".so")
+        bundle = cache / key
+        so = bundle / "_h3_ascendc_ext.so"
         if build and not so.exists():
             cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-            deadline = time.monotonic() + 45
-            with so.with_suffix(".lock").open("a") as lock:
+            deadline = time.monotonic() + 120
+            with bundle.with_suffix(".lock").open("a") as lock:
                 while True:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -44,17 +53,35 @@ def load(build=False):
                         time.sleep(.05)
                 if not so.exists():
                     with tempfile.TemporaryDirectory(dir=cache) as d:
-                        tmp = Path(d) / "ops.so"
+                        staging = Path(d) / "bundle"
+                        staging.mkdir()
+                        tmp = staging / "ops.so"
                         subprocess.run([compiler, "-x", "asc", "--npu-arch=dav-2201",
                                         "-O3", "-std=c++17", "-fPIC", "-shared", src,
                                         "-I" + str(root / "include"), "-L" + str(root / "lib64"),
                                         "-lascendcl", "-lruntime", "-lascendc_runtime", "-o", tmp],
                                        cwd=d, capture_output=True, check=True,
                                        timeout=deadline - time.monotonic())
-                        os.replace(tmp, so)
-        lib = C.CDLL(str(so))
+                        started = time.monotonic()
+                        includes = (sysconfig.get_path("include"), root / "include",
+                                    torch / "include", torch / "include/torch/csrc/api/include",
+                                    npu / "include", npu / "include/third_party/acl/inc")
+                        subprocess.run(["g++", "-std=c++17", "-O3", "-shared", "-fPIC",
+                                        *("-I" + str(i) for i in includes), bridge, "-L" + str(staging),
+                                        "-L" + str(npu / "lib"), "-L" + str(torch / "lib"),
+                                        "-L" + str(root / "lib64"), "-l:ops.so", "-ltorch_npu",
+                                        "-ltorch_python", "-ltorch_cpu", "-lc10", "-lascendcl",
+                                        f"-Wl,-rpath,$ORIGIN:{npu}/lib:{torch}/lib:{root}/lib64",
+                                        "-o", staging / so.name], cwd=d, capture_output=True,
+                                       check=True, timeout=deadline - time.monotonic())
+                        print("queue_compile_sec", time.monotonic() - started, flush=True)
+                        os.replace(staging, bundle)
+        importlib.import_module("torch")  # Initialize libtorch and the Python tensor type first.
+        spec = importlib.util.spec_from_file_location("_h3_ascendc_ext", so)
+        lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lib)
         for name in ("gate", "pack", "unpack"):
-            getattr(lib, name).restype = None
+            getattr(lib, "queued_" + name)
         _lib = lib
         return lib
     except Exception as exc:
@@ -86,12 +113,11 @@ def run(name, tensors, *params):
         params += tuple(tensors[j].stride(0) for j in strided)
     if name == "pack" and tensors[-1].dtype != torch.float16:
         return False
-    stream = torch.npu.current_stream(tensors[0].device)
     cores = lib.aiv()
     if cores <= 0:
         return False
-    getattr(lib, name)(cores, C.c_void_p(stream.npu_stream),
-                       *(C.c_void_p(t.data_ptr()) for t in tensors), *params)
+    scalars = tuple(v.value if isinstance(v, c_float) else v for v in params)
+    getattr(lib, "queued_" + name)(cores, tensors, *scalars)
     if name not in _active:
         _active.add(name)
         if name == "gate":
