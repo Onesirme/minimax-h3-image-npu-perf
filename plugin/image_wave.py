@@ -139,34 +139,6 @@ def encode(pipeline, parsed, image, text, noise_npu=None):
     return branch, noise_npu
 
 
-def _batch_noise_tp2(pipeline, parsed, image):
-    import torch.distributed as dist
-    if not dist.is_initialized() or not hasattr(pipeline, "_dit_rank"):
-        return [None] * len(parsed)
-    try:
-        from vllm.distributed import get_tp_group
-        tp = get_tp_group()
-        group = tp.device_group
-        if dist.get_world_size(group) != 2:
-            return [None] * len(parsed)
-        src_global = dist.get_global_rank(group, 0)
-    except Exception:
-        return [None] * len(parsed)
-    w0, h0 = parsed[0]["canvas"]
-    lh, lw = h0 // 16, w0 // 16
-    seq_rows = (lh * lw) // 4
-    row_width = image._LATENT_CHANNELS * 4
-    if pipeline._dit_rank == 0:
-        noises = []
-        for p in parsed:
-            rng = torch.Generator(device=p["generator_device"]).manual_seed(p["seed"])
-            noises.append(pipeline._noise_rows(rng, lh, lw))
-        buf = torch.stack(noises, dim=0).to(device=pipeline.device, dtype=torch.float32)
-    else:
-        buf = torch.empty((len(parsed), seq_rows, row_width), device=pipeline.device, dtype=torch.float32)
-    dist.broadcast(buf, src=src_global, group=group)
-    return [buf[i].contiguous() for i in range(len(parsed))]
-
 
 def denoise_pair(pipeline, parsed, image):
     from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
@@ -178,8 +150,7 @@ def denoise_pair(pipeline, parsed, image):
     if _st: torch.npu.synchronize()
     _t1 = time.perf_counter() if _st else 0.0
     mem_probe(pipeline._dit_rank, "text_encode_wave")
-    noises = _batch_noise_tp2(pipeline, parsed, image)
-    branches, rows = zip(*(encode(pipeline, p, image, text, n) for p, text, n in zip(parsed, texts, noises)))
+    branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
     if _st: torch.npu.synchronize()
     _t2 = time.perf_counter() if _st else 0.0
     sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)
