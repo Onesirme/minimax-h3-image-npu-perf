@@ -25,6 +25,19 @@ class Launcher(unittest.TestCase):
             launch.main()
         self.assertEqual(exc.exception.code, 2)
 
+    def test_vae_full_batch(self):
+        for env, expected in (({}, "1"), ({"H3_VAE_FULL_BATCH": "0"}, "0"),
+                              ({"H3_VAE_FUSION": "1", "H3_VAE_FULL_BATCH": "1"}, "1"),
+                              ({"H3_VAE_FUSION": "0", "H3_VAE_FULL_BATCH": "1"}, "0"),
+                              ({"H3_VAE_SPLIT_LINEAR": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")):
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print"), (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                self.assertEqual(os.environ["H3_VAE_FULL_BATCH"], expected)
+        with patch.dict(os.environ, H3_VAE_FULL_BATCH="2", clear=True), patch.object(sys, "stderr"), (
+                patch.object(sys, "argv", ["launch.py", "--dry-run"])), self.assertRaises(SystemExit):
+            launch.main()
+
     def test_placement_flags(self):
         for env, expected in [({}, "1"), ({"H3_WAVE": "2"}, "0"),
                               ({"H3_NZ": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")]:

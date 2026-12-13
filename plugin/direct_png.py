@@ -1,5 +1,6 @@
 """Optional MiniMax H3 RGB path for Omni's uncompressed PNG responses."""
 from contextvars import ContextVar
+import ctypes
 from functools import wraps
 import os
 from pathlib import Path
@@ -11,6 +12,26 @@ import zlib
 import numpy as np
 from PIL import Image
 import pybase64
+
+
+def _checksum(name, initial, fallback):
+    """Use the system libdeflate when available. Both inputs are writable byte views."""
+    try:
+        fn = getattr(ctypes.CDLL("libdeflate.so.0"), name)
+    except (OSError, AttributeError):
+        return fallback
+    fn.argtypes = (ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t)
+    fn.restype = ctypes.c_uint32
+
+    def checksum(data):
+        first = ctypes.c_ubyte.from_buffer(data)
+        return fn(initial, ctypes.byref(first), data.nbytes)
+
+    return checksum
+
+
+_adler32 = _checksum("libdeflate_adler32", 1, zlib.adler32)
+_crc32 = _checksum("libdeflate_crc32", 0, zlib.crc32)
 
 
 def _is_rgb(array):
@@ -42,8 +63,8 @@ def direct_png(rgb):
         struct.pack_into("<BHH", buf, pos, start + n == len(raw), n, n ^ 65535)
         buf[pos + 5:pos + 5 + n] = raw[start:start + n]
         pos += n + 5
-    struct.pack_into(">I", buf, pos, zlib.adler32(raw))
-    struct.pack_into(">II4sI", buf, pos + 4, zlib.crc32(buf[37:pos + 4]), 0, b"IEND", zlib.crc32(b"IEND"))
+    struct.pack_into(">I", buf, pos, _adler32(raw))
+    struct.pack_into(">II4sI", buf, pos + 4, _crc32(buf[37:pos + 4]), 0, b"IEND", zlib.crc32(b"IEND"))
     return buf
 
 

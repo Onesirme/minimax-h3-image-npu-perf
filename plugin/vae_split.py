@@ -189,12 +189,17 @@ class _Request:
 @contextmanager
 def split_linear_decode(source, tiles, fn, chunk, batch):
     """One instance/request patch. Other threads and nested decoders stay native."""
+    full = os.getenv("H3_VAE_FULL_BATCH") == "1" and os.getenv("H3_VAE_FUSION") == "1"
     prepared = (_eligible(source, tiles, fn, chunk, batch)
-                if os.getenv("H3_VAE_SPLIT_LINEAR", "0") == "1" else None)
+                if full or os.getenv("H3_VAE_SPLIT_LINEAR", "0") == "1" else None)
     if prepared is None:
         yield fn, batch
         return
     owner, linears = prepared
+    if full and getattr(owner.decoder, "_h3_vae_fusion", False):
+        # tp2_tiles already supplies each rank's 32, 29 or 28 tiles in order.
+        yield fn, 32
+        return
     with _locks_guard:
         lock = _locks.setdefault(owner, threading.Lock())
     if not lock.acquire(blocking=False):

@@ -8,6 +8,7 @@ import torch.nn.functional as F
 # Also used by the separate split-linear plugin when both paths are installed.
 EXACT_FULL32_SUFFIXES = ("x_embedder", "ff.w1", "proj_out")
 _BATCHES = (32,)
+_FULL_BATCHES = (8, 28, 29, 32)
 _EPS = 1e-5
 
 try:
@@ -85,19 +86,29 @@ def _split8(linear, x):
     return torch.cat([linear(part) for part in x.split(8, dim=0)], dim=0)
 
 
-def _attention(attn, x, rope):
+def _batches():
+    if os.getenv("H3_VAE_FUSION") == "1" and os.getenv("H3_VAE_FULL_BATCH") == "1":
+        return _FULL_BATCHES
+    return _BATCHES
+
+
+def _whole(linear, x):
+    return linear(x)
+
+
+def _attention(attn, x, rope, project):
     batch, seq, _ = x.shape
-    qkv = _split8(attn.to_qkv, x).view(batch, seq, 16, 192)
+    qkv = project(attn.to_qkv, x).view(batch, seq, 16, 192)
     q, k, v = qkv.chunk(3, dim=-1)
     oq = x.new_empty((batch, 16, seq, 64))
     ok = torch.empty_like(oq)
     _qk_bnsd[(batch * seq,)](q, k, rope[0], rope[1], oq, ok, seq, _EPS)
     out = F.scaled_dot_product_attention(oq, ok, v.transpose(1, 2))
-    return _split8(attn.to_out, out.transpose(1, 2).reshape(batch, seq, 1024))
+    return project(attn.to_out, out.transpose(1, 2).reshape(batch, seq, 1024))
 
 
 def _supported(x, rope):
-    return (not torch.is_grad_enabled() and x.ndim == 3 and x.shape[0] in _BATCHES
+    return (not torch.is_grad_enabled() and x.ndim == 3 and x.shape[0] in _batches()
             and x.shape[1] in (256, 261) and x.shape[2] == 1024
             and x.dtype == torch.bfloat16 and x.device.type == "npu" and x.is_contiguous()
             and len(rope) == 2 and all(t.shape == (1, x.size(1), 1, 32)
@@ -107,6 +118,7 @@ def _supported(x, rope):
 
 def _install_block(block):
     native = block.forward
+    project = _whole if _batches() == _FULL_BATCHES else _split8
     w1 = block.norm1.weight.detach().float().contiguous()
     w2 = block.norm2.weight.detach().float().contiguous()
 
@@ -114,11 +126,9 @@ def _install_block(block):
     def forward(x, rope):
         if not _supported(x, rope) or w1.device != x.device:
             return native(x, rope)
-        x = x + _attention(block.attn, _rms(x, w1), rope) * block.scale1
-        hidden = _rms(x, w2)
-        projected = block.ff.w1(hidden) if x.size(0) == 32 else _split8(block.ff.w1, hidden)
-        gate, up = projected.chunk(2, dim=-1)
-        return x + _split8(block.ff.w2, F.silu(gate).mul_(up)) * block.scale2
+        x = x + _attention(block.attn, _rms(x, w1), rope, project) * block.scale1
+        gate, up = block.ff.w1(_rms(x, w2)).chunk(2, dim=-1)
+        return x + project(block.ff.w2, F.silu(gate).mul_(up)) * block.scale2
 
     block._h3_fused_forward = forward
     block.forward = forward
@@ -150,7 +160,7 @@ def install_vae_fusion(vae):
         if not args:
             return
         x = args[0]
-        if (torch.is_grad_enabled() or x.ndim != 4 or x.shape[0] not in _BATCHES
+        if (torch.is_grad_enabled() or x.ndim != 4 or x.shape[0] not in _batches()
                 or x.shape[1:] != (24, 16, 16) or x.device.type != "npu" or x.dtype != torch.bfloat16):
             return
         weights = [m.weight for m in module.modules() if isinstance(m, torch.nn.Linear)]
@@ -164,8 +174,8 @@ def install_vae_fusion(vae):
             _install_block(block)
         handle.remove()
         module._h3_fusion_ready = True
-        print(f"[H3] VAE fusion installed: {len(blocks)} blocks, {len(weights)} NZ linears, "
-              "split8 QKV/attn out/FF w2", flush=True)
+        mode = "full batch" if _batches() == _FULL_BATCHES else "split8 QKV/attn out/FF w2"
+        print(f"[H3] VAE fusion installed: {len(blocks)} blocks, {len(weights)} NZ linears, {mode}", flush=True)
 
     handle = decoder.register_forward_pre_hook(prepare)
     decoder._h3_fusion_prepare = prepare
