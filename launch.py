@@ -66,7 +66,7 @@ def main():
         if not (model / "text_encoder").is_dir():
             print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
     try:
-        wave = int(os.getenv("H3_WAVE", "1"))
+        wave = int(os.getenv("H3_WAVE", "3" if n == 2 else "1"))
         layers = int(os.getenv("H3_HOST_LAYERS", "0"))
         chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
         if not 0 <= chunk <= 256:
@@ -83,7 +83,7 @@ def main():
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
         os.environ["H3_VISION_HOST"] = os.getenv("H3_VISION_HOST", "0" if layers else "1") if n == 2 else "0"
-        wait = int(os.getenv("H3_WAIT_MS", "40" if wave >= 2 else "35"))
+        wait = int(os.getenv("H3_WAVE_WAIT_MS", os.getenv("H3_WAIT_MS", "250")))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
         if chunks not in (1, 2, 3, 4) or (chunks > 1 and not can_chunk):
@@ -91,8 +91,10 @@ def main():
         os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
         os.environ["H3_CHAIN"] = os.getenv("H3_CHAIN", "1") if can_chunk else "0"
         if wave not in (1, 2, 3, 4, 5) or (wave >= 2 and n != 2) or not 0 <= wait <= 500:
-            p.error("H3_WAVE>=2 needs TP2, H3_WAVE must be 1..5 and H3_WAIT_MS in [0,500]")
+            p.error("H3_WAVE>=2 needs TP2, H3_WAVE must be 1..5 and H3_WAVE_WAIT_MS in [0,500]")
         os.environ["H3_WAVE"] = str(wave)
+        os.environ["H3_WAVE_WAIT_MS"] = str(wait)
+        os.environ.setdefault("H3_PAIR_TEXT", "0")
         if wave >= 2:
             parallel += ["--max-num-seqs", str(wave), "--request-batch-max-wait-ms", str(wait)]
     except ValueError as error:

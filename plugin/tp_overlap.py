@@ -31,6 +31,24 @@ def gate_enabled():
             and int(os.getenv("H3_REDUCE_CHUNKS", "1")) >= 2)
 
 
+def warm_wave3_gate(args, chunks):
+    """Compile the full and tail gate grids on the first solo 4K forward."""
+    from gate_pad import padded_norm_into
+
+    r, g, w, shift, scale, idx, eps = args
+    rows = 3 * 16528
+    size = (rows + chunks * 256 - 1) // (chunks * 256) * 256
+    grids = sorted({size, (rows - 1) % size + 1}, reverse=True)
+    # Use actual activation and index strides, discard both scratch outputs.
+    if len(r) < size:
+        return False
+    o, y = torch.empty_like(r[:size]), torch.empty_like(r[:size])
+    for n in grids:
+        padded_norm_into(r[:n], g, r[:n], w, shift, scale, idx[:n], eps, o[:n], y[:n])
+    print(f"[H3] gate_pad warmup rows={rows} grids={grids}", flush=True)
+    return True
+
+
 def project_gated(x, weight, reduce_async, chunks, args, side):
     from gate_pad import padded_norm_into
 
@@ -68,12 +86,14 @@ def enable_overlap(pipeline, chunks):
 
     gated = gate_enabled() and chunks >= 2
     seen = set()
+    warm_gate = gated and os.getenv("H3_WAVE") == "3"
 
     def wrap(layer, name):
         native = layer.forward
 
         @wraps(native)
         def run(x):
+            nonlocal warm_gate
             if (torch.is_grad_enabled() or x.device.type != "npu"
                     or x.ndim != 2 or x.shape[0] < 16384 or x.dtype != torch.bfloat16
                     or layer.weight.dtype != x.dtype or not x.is_contiguous()
@@ -88,6 +108,8 @@ def enable_overlap(pipeline, chunks):
             if ctx is not None and ctx[0] is layer and layer.weight.shape == (5376, x.shape[1]):
                 args = ctx[1]()
                 if args is not None and len(args[0]) == len(x):
+                    if warm_gate and len(x) < 32768:
+                        warm_gate = not warm_wave3_gate(args, chunks)
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
                                          chunks, args, ctx[2])

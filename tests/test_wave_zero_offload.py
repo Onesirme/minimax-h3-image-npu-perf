@@ -60,6 +60,23 @@ class WaveZeroOffload(unittest.TestCase):
         self.assertTrue(torch.equal(table.current["6"], layers["6"](torch.nn.functional.silu(mixed).bfloat16())[0]))
 
     @torch.no_grad()
+    def test_wave3_gate_warmup(self):
+        from tp_overlap import warm_wave3_gate
+
+        r = torch.randn(16528, 2)
+        before = r.clone()
+        gate = Mock()
+        args = (r, None, None, None, None, torch.arange(len(r)), 1e-6)
+        with patch.dict(sys.modules, gate_pad=NS(padded_norm_into=gate)):
+            self.assertTrue(warm_wave3_gate(args, 4))
+        self.assertEqual([len(call.args[0]) for call in gate.call_args_list], [12544, 11952])
+        for call in gate.call_args_list:
+            self.assertEqual(len(call.args[6]), len(call.args[0]))
+            for out in call.args[-2:]:
+                self.assertNotEqual(out.data_ptr(), r.data_ptr())
+        self.assertTrue(torch.equal(r, before))
+
+    @torch.no_grad()
     def test_gate_and_pipeline_bounds(self):
         dev = NS(type="npu")
         layer = NS(weight=NS(shape=(10752, 5376), dtype=torch.bfloat16), bias=None,

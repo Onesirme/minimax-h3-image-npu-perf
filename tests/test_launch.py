@@ -41,7 +41,7 @@ class Launcher(unittest.TestCase):
     def test_placement_flags(self):
         for env, expected in [({}, "1"),
                               ({"H3_NZ": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")]:
-            env.update(H3_ADALN_HOST="1", H3_REPLICATE="1")
+            env.update(H3_WAVE="1", H3_ADALN_HOST="1", H3_REPLICATE="1")
             with patch.dict(os.environ, env, clear=True), patch.object(launch, "visible_count", return_value=2), \
                     patch.object(sys, "argv", ["launch.py", "--dry-run"]):
                 launch.main()
@@ -69,12 +69,17 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_CHAIN"], "1" if devices >= 2 else "0")
                     for key in ("H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP"):
                         self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
-                    self.assertEqual(os.environ["H3_WAVE"], "1")
+                    self.assertEqual(os.environ["H3_WAVE"], "3" if devices >= 2 else "1")
+                    self.assertEqual(os.environ["H3_PAIR_TEXT"], "0")
+                    self.assertEqual(os.environ["H3_WAVE_WAIT_MS"], "250")
                     for flag in ("H3_ADALN_HOST", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC"):
                         self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_REPLICATE"], "0")
                     self.assertNotIn("TASK_QUEUE_ENABLE", os.environ)
-                    self.assertNotIn("--request-batch-max-wait-ms", command)
+                    if devices >= 2:
+                        self.assertEqual(command[-4:], ["--max-num-seqs", "3", "--request-batch-max-wait-ms", "250"])
+                    else:
+                        self.assertNotIn("--request-batch-max-wait-ms", command)
                     self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
                                      "ascend_laser_attention" if devices >= 2 else None)
                     self.assertEqual(os.environ["H3_TILE_CHUNK"], "32" if devices >= 2 else "0")
@@ -148,19 +153,28 @@ class Launcher(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
             run.assert_not_called()
 
+    def test_wave_overrides(self):
+        for extra, wait in (({}, 80), ({"H3_WAVE_WAIT_MS": "0"}, 0)):
+            env = dict(H3_WAIT_MS="80", H3_PAIR_TEXT="1", **extra)
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print") as log, (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                self.assertIn(f"--max-num-seqs 3 --request-batch-max-wait-ms {wait}", log.call_args.args[0])
+                self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
+
     def test_wave_config(self):
         for wave in (2, 3, 4, 5):
             with self.subTest(wave=wave), patch.dict(os.environ, {"H3_WAVE": str(wave)}, clear=True), \
                     patch.object(sys, "argv", ["launch.py", "--dry-run"]), patch("builtins.print") as log:
                 launch.main()
-                self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 40", log.call_args.args[0])
+                self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 250", log.call_args.args[0])
                 self.assertEqual(os.environ["H3_HOST_LAYERS"], "0")
                 self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "4")
                 for flag in ("VISION_HOST", "ADALN_HOST", "CHAIN", "GATE_PAD", "GATE_OVERLAP",
                              "DIT_ROPE", "QKV_PIPE", "QKV_PACK_FUSE", "LASER_IO", "VAE_FUSION",
                              "VAE_FULL_BATCH", "DIRECT_PNG", "FAST_JSON", "ASYNC_POSTPROC"):
                     self.assertEqual(os.environ["H3_" + flag], "1", flag)
-        for env in ({"H3_WAVE":"0"}, {"H3_WAVE":"6"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
+        for env in ({"H3_WAVE":"0"}, {"H3_WAVE":"6"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"}, {"H3_WAVE_WAIT_MS":"501"},
                     {"H3_REDUCE_CHUNKS":"5"}, {"H3_PAIR_TEXT":"bad"}, {"H3_CHAIN":"-1"},
                     {"H3_NZ":"0","H3_REDUCE_CHUNKS":"2"}, {"H3_LASER_IO":"9"}, {"H3_DIT_ROPE":"bad"},
                     {"H3_QKV_PACK_FUSE":"2"}, {"H3_QKV_PIPE":"2"}, {"H3_GATE_PAD":"bad"}, {"H3_GATE_OVERLAP":"bad"}):
