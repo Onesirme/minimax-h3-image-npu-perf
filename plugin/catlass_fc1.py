@@ -24,7 +24,7 @@ def load(build=False):
         root = Path(__file__).resolve().parent
         cache = Path(os.getenv('H3_ASCENDC_CACHE', tempfile.gettempdir())) / 'm9'
         files = [root / f for f in ('m9_build.sh', 'm9_fc1.cpp', 'm9_queue.cpp')]
-        headers = Path(os.getenv('H3_CATLASS_ROOT', '/workspace/.op_coord/tmp/catlass')) / 'include'
+        headers = Path(os.getenv('H3_CATLASS_ROOT', str(root / 'third_party' / 'catlass'))) / 'include'
         digest = hashlib.sha256(repr((sys.version, sys.prefix, os.getenv('ASCEND_HOME_PATH'),
                                       str(headers))).encode())
         for path in files + sorted(headers.rglob('*.hpp')):

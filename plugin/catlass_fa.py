@@ -25,8 +25,8 @@ def load(build=False):
         root = Path(__file__).resolve().parent
         cache = Path(os.getenv("H3_ASCENDC_CACHE", tempfile.gettempdir())) / "m12"
         files = [root / f for f in ("m12_build.sh", "m12_fa.cpp", "m12_queue.cpp", "qk_matmul_m12.hpp", "pv_matmul_m12c.hpp")]
-        headers = Path(os.getenv("H3_CATLASS_ROOT", "/workspace/.op_coord/tmp/catlass")) / "include"
-        fa3 = Path(os.getenv("H3_FA3_ROOT", "/workspace/.op_coord/tmp/flash_attn_npu_3/flash_attn_npu_3"))
+        headers = Path(os.getenv("H3_CATLASS_ROOT", str(root / "third_party" / "catlass"))) / "include"
+        fa3 = Path(os.getenv("H3_FA3_ROOT", str(root / "third_party" / "fa3")))
         digest = hashlib.sha256(repr((sys.version, sys.prefix, os.getenv("ASCEND_HOME_PATH"), str(headers), str(fa3))).encode())
         for path in files:
             digest.update(path.read_bytes())

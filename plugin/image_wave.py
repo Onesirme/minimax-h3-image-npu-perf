@@ -109,21 +109,63 @@ def text_pair(pipeline, parsed, image):
     return result
 
 
-def encode(pipeline, parsed, image, text):
+_PACKED_CACHE = {}
+
+
+def _get_packed(image, length, h, w):
+    key = (length, h, w)
+    cached = _PACKED_CACHE.get(key)
+    if cached is None:
+        cached = image.minimax_h3_packed_sequence_ref2va_blocks(
+            text_len=length, latent_t=1, latent_h=h, latent_w=w, audio_t=0, ref_blocks=[],
+            seq_len=image._image_packed_seq_len(length + h * w // 4))
+        _PACKED_CACHE[key] = cached
+    return cached
+
+
+def encode(pipeline, parsed, image, text, noise_npu=None):
     w, h = parsed["canvas"]
     h, w = h // 16, w // 16
-    rng = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
-    noise = pipeline._noise_rows(rng, h, w)
+    if noise_npu is None:
+        rng = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
+        noise_npu = pipeline._noise_rows(rng, h, w).to(device=pipeline.device, dtype=torch.float32)
     hidden, tags = text
     length = hidden.shape[0]
-    packed = image.minimax_h3_packed_sequence_ref2va_blocks(
-        text_len=length, latent_t=1, latent_h=h, latent_w=w, audio_t=0, ref_blocks=[],
-        seq_len=image._image_packed_seq_len(length + h*w//4))
+    packed = _get_packed(image, length, h, w)
     tokens = packed["token_tags"].clone()
     tokens[packed["text_pos"].view(-1)] = tags
     branch = image.MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden,
                                          token_tags=tokens, device=pipeline.device)
-    return branch, noise.to(device=pipeline.device, dtype=torch.float32)
+    return branch, noise_npu
+
+
+def _batch_noise_tp2(pipeline, parsed, image):
+    import torch.distributed as dist
+    if not dist.is_initialized() or not hasattr(pipeline, "_dit_rank"):
+        return [None] * len(parsed)
+    try:
+        from vllm.distributed import get_tp_group
+        tp = get_tp_group()
+        group = tp.device_group
+        if dist.get_world_size(group) != 2:
+            return [None] * len(parsed)
+        src_global = dist.get_global_rank(group, 0)
+    except Exception:
+        return [None] * len(parsed)
+    w0, h0 = parsed[0]["canvas"]
+    lh, lw = h0 // 16, w0 // 16
+    seq_rows = (lh * lw) // 4
+    row_width = image._LATENT_CHANNELS * 4
+    if pipeline._dit_rank == 0:
+        noises = []
+        for p in parsed:
+            rng = torch.Generator(device=p["generator_device"]).manual_seed(p["seed"])
+            noises.append(pipeline._noise_rows(rng, lh, lw))
+        buf = torch.stack(noises, dim=0).to(device=pipeline.device, dtype=torch.float32)
+    else:
+        buf = torch.empty((len(parsed), seq_rows, row_width), device=pipeline.device, dtype=torch.float32)
+    dist.broadcast(buf, src=src_global, group=group)
+    return [buf[i].contiguous() for i in range(len(parsed))]
 
 
 def denoise_pair(pipeline, parsed, image):
@@ -136,7 +178,8 @@ def denoise_pair(pipeline, parsed, image):
     if _st: torch.npu.synchronize()
     _t1 = time.perf_counter() if _st else 0.0
     mem_probe(pipeline._dit_rank, "text_encode_wave")
-    branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
+    noises = _batch_noise_tp2(pipeline, parsed, image)
+    branches, rows = zip(*(encode(pipeline, p, image, text, n) for p, text, n in zip(parsed, texts, noises)))
     if _st: torch.npu.synchronize()
     _t2 = time.perf_counter() if _st else 0.0
     sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)

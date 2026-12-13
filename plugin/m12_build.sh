@@ -2,8 +2,8 @@ set -eu
 ROOT=$(cd "$(dirname "$0")" && pwd)
 OUT=${TMPDIR:-/tmp}
 A=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.1}
-C=${H3_CATLASS_ROOT:-/workspace/.op_coord/tmp/catlass}
-F=${H3_FA3_ROOT:-/workspace/.op_coord/tmp/flash_attn_npu_3/flash_attn_npu_3}
+C=${H3_CATLASS_ROOT:-$ROOT/third_party/catlass}
+F=${H3_FA3_ROOT:-$ROOT/third_party/fa3}
 PINC=${H3_PYTHON_INC:-/usr/local/python3.12.16/include/python3.12}
 TORCH_DIR=${H3_TORCH_DIR:-/usr/local/python3.12.16/lib/python3.12/site-packages/torch}
 TORCH_NPU_DIR=${H3_TORCH_NPU_DIR:-/usr/local/python3.12.16/lib/python3.12/site-packages/torch_npu}

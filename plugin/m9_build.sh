@@ -1,6 +1,6 @@
 set -eu
 src=$(cd $(dirname $0) && pwd)
-C=${H3_CATLASS_ROOT:-/workspace/.op_coord/tmp/catlass}
+C=${H3_CATLASS_ROOT:-$src/third_party/catlass}
 A=${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.1}
 P=${H3_PYTHON_ROOT:-/usr/local/python3.12.16}
 L=$P/lib/python3.12/site-packages
