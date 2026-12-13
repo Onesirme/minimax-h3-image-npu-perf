@@ -79,11 +79,19 @@ def ensure_layout(self):
             self._h3_table = install_table(self.transformer)
             torch.npu.empty_cache()
         count = 0
+        fused_fc1 = 0
         for block in self.transformer.blocks:
-            if os.getenv("H3_PAD_256") == "1":
+            fused = False
+            if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
+                from catlass_fc1 import install
+                fused = install(block.mlp)
+                fused_fc1 += int(fused)
+            if not fused and os.getenv("H3_PAD_256") == "1":
                 from pad256 import wrap_fc1
                 wrap_fc1(block.mlp.fc1)
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                if fused and layer is block.mlp.fc1:
+                    continue
                 w = layer.weight
                 if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
                         or torch_npu.get_npu_format(w) == 29):
@@ -102,7 +110,7 @@ def ensure_layout(self):
             self._h3_table.prefill(self.transformer.time_embedder, minimax_h3_image_run_sigmas(self.pdd_sigmas),
                                    self.device)
         self._h3_nz_ready = True
-        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
+        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights (CATLASS FC1+SwiGLU={fused_fc1})", flush=True)
 
 
 def prepare_dit_layout(pipeline):

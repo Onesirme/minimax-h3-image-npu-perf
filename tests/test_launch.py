@@ -54,9 +54,10 @@ class Launcher(unittest.TestCase):
             (Path(name) / "text_encoder").mkdir()
             for devices in (1, 2, 4, 8):
                 with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=devices), \
-                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.direct_png._library") as png:
+                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.catlass_fc1.load") as load_fc1, patch("plugin.direct_png._library") as png:
                     launch.main()
                     self.assertEqual(load.called, devices >= 2)
+                    self.assertEqual(load_fc1.called, devices >= 2)
                     png.assert_not_called()
                     command = run.call_args.args[1]
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
@@ -72,7 +73,9 @@ class Launcher(unittest.TestCase):
                     for key in ("H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP"):
                         self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE"], "3" if devices >= 2 else "1")
-                    self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
+                    self.assertEqual(os.environ["H3_PAIR_TEXT"], "0")
+                    self.assertEqual(os.environ["H3_SP_HALF"], "0")
+                    self.assertEqual(os.environ["H3_CATLASS_FC1_SWIGLU"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_CMO_PREFETCH"], "0")
                     self.assertNotIn("HCCL_OP_EXPANSION_MODE", os.environ)
                     self.assertEqual(os.environ["H3_FUSED_PNG"], "0")
