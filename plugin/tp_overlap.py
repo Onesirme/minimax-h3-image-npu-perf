@@ -10,6 +10,11 @@ import torch.distributed as dist
 import pad256
 
 
+def adaptive_chunks(rows, configured):
+    # Keep solo 4K tails away from small-M split-K kernels.
+    return min(configured, 4) if rows <= 20000 else configured
+
+
 def project_chunks(x, weight, reduce_async, chunks):
     # Keep the output alive until HCCL finishes all disjoint row ranges.
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
@@ -90,6 +95,7 @@ def enable_overlap(pipeline, chunks):
 
     gated = gate_enabled() and chunks >= 2
     seen = set()
+    logged_chunks = set()
     warm_gate = gated and os.getenv("H3_WAVE") == "3"
 
     def wrap(layer, name):
@@ -105,9 +111,10 @@ def enable_overlap(pipeline, chunks):
                     or not layer.reduce_results or layer.tp_size != 2
                     or not isinstance(layer.quant_method, UnquantizedLinearMethod)):
                 return native(x)
-            if not getattr(pipeline, "_h3_chunk_seen", False):
-                print(f"[H3] async TP2 all_reduce chunks={chunks} rows={x.shape[0]}", flush=True)
-                pipeline._h3_chunk_seen = True
+            actual = adaptive_chunks(len(x), chunks)
+            if actual not in logged_chunks:
+                print(f"[H3] async TP2 all_reduce chunks={actual} rows={x.shape[0]}", flush=True)
+                logged_chunks.add(actual)
             ctx = consumer.get() if gated else None
             if ctx is not None and ctx[0] is layer and layer.weight.shape == (5376, x.shape[1]):
                 args = ctx[1]()
@@ -116,13 +123,13 @@ def enable_overlap(pipeline, chunks):
                         warm_gate = not warm_wave3_gate(args, chunks)
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
-                                         chunks, args, ctx[2])
-                    if name not in seen:
-                        print(f"[H3] gate_overlap {name} chunks={chunks} rows={len(x)}", flush=True)
-                        seen.add(name)
+                                         actual, args, ctx[2])
+                    if (name, actual) not in seen:
+                        print(f"[H3] gate_overlap {name} chunks={actual} rows={len(x)}", flush=True)
+                        seen.add((name, actual))
                     return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
-                               lambda z: dist.all_reduce(z, group=group, async_op=True), chunks)
+                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual)
             return (y, None) if layer.return_bias else y
 
         layer.forward = run
