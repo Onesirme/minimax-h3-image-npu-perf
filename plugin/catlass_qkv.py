@@ -120,7 +120,7 @@ def install(attn):
         meta = tuple(ends + [m]*missing + totals + [0]*missing + valid + [0]*missing)
         q = x.new_empty((m*28, 128))
         k = torch.empty_like(q)
-        v = torch.empty_like(q, dtype=torch.float16 if v_fp16 else torch.bfloat16)
+        v = torch.empty_like(q, dtype=torch.float16 if int(v_fp16) else torch.bfloat16)
         ws = x.new_empty((cores, 2, 128, 256))
         lib.launch((x, w, qw, kw, table, q, k, v, ws), meta,
                    attn.q_norm.variance_epsilon, int(v_fp16))

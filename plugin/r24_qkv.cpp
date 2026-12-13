@@ -105,7 +105,7 @@ __global__ __aicore__ void r24_qkv(
                     for(int j=0;j<live;j+=Tile) {
                         int size=(live-j<Tile ? live-j : Tile)*D;
                         Cast(f,input[j*D],RoundMode::CAST_NONE,size);
-                        Muls(f,f,0.00390625f,size);
+                        if(v_fp16==1) Muls(f,f,0.00390625f,size);
                         Cast(output[j*D].ReinterpretCast<half>(),f,RoundMode::CAST_RINT,size);
                         PipeBarrier<PIPE_V>();
                     }
@@ -141,7 +141,9 @@ __global__ __aicore__ void r24_qkv(
                     Mul(ac,f,cs,48,rows,rot); Mul(bs,f[48],cs[48],48,rows,rot);
                     Mul(bc,f[48],cs,48,rows,rot); Mul(as,f,cs[48],48,rows,rot);
                     Sub(f,ac,bs,48,rows,combine); Add(f[48],bc,as,48,rows,combine);
-                    Muls(f,f,0.00390625f,size); Cast(dst,f,RoundMode::CAST_RINT,size);
+                    if(v_fp16==2) { if(part==0) Muls(f,f,0.08838834764831843f,size); }
+                    else { Muls(f,f,0.00390625f,size); }
+                    Cast(dst,f,RoundMode::CAST_RINT,size);
                     PipeBarrier<PIPE_V>();
                 }
                 PipeBarrier<PIPE_ALL>();

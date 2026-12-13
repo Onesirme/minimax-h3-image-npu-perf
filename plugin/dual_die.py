@@ -121,6 +121,8 @@ def ensure_layout(self):
 
 
 def prepare_dit_layout(pipeline):
+    from shm_ring import install_shm_ring
+    install_shm_ring()
     """Store only frozen DiT projection weights in Ascend's lossless blocked layout."""
     original = pipeline._denoise
     if getattr(original, "_h3_nz", False):

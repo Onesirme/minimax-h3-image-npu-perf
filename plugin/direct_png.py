@@ -246,7 +246,14 @@ def patch_wait(cls):
     def end(self, decision, *, now, stable_since):
         if decision.deadline is None or decision.max_batch != 3:
             return native(self, decision, now=now, stable_since=stable_since)
-        return self.num_waiting_requests() >= decision.max_batch or now >= decision.deadline
+        waiting = self.num_waiting_requests()
+        if os.getenv("H3_SMART_WAIT") == "1":
+            pair = waiting == 2 and getattr(self, "_h3_last_full", False)
+            if pair or waiting >= decision.max_batch or now >= decision.deadline:
+                self._h3_last_full = waiting >= decision.max_batch
+                return True
+            return False
+        return waiting >= decision.max_batch or now >= decision.deadline
 
     end._h3 = True
     cls.should_end_admission_wait = end
@@ -258,6 +265,8 @@ if __name__ == "__main__":
     from vllm_omni.entrypoints.openai import api_server
 
     from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
+    from shm_ring import install_shm_ring
+    install_shm_ring()
     patch_wait(RequestScheduler)
     from direct_png import install as install_png
     install_png(pipeline_minimax_h3_image, api_server)
