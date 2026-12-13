@@ -179,6 +179,11 @@ def decode(pipeline, rows, p, image):
     return rgb.cpu()
 
 
+def maybe_trim_reserved():
+    if torch.npu.memory_reserved() > 52 * 1024**3:
+        torch.npu.empty_cache()
+
+
 def register_pair():
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as image
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
@@ -202,8 +207,13 @@ def register_pair():
     @wraps(original)
     @torch.no_grad()
     def forward(self, request):
+        if not getattr(self, "_h3_trimmed_start", False):
+            maybe_trim_reserved()
+            self._h3_trimmed_start = True
         if request.num_reqs == 1:
-            return original(self, request)
+            result = original(self, request)
+            maybe_trim_reserved()
+            return result
         singles = [type(request)(requests=[req]) for req in request.requests]
         parsed = [self._parse_request(single) for single in singles]
         if (not 2 <= len(parsed) <= int(os.environ["H3_WAVE"]) or any(p["references"] or p["output_type"] == "latent" for p in parsed)

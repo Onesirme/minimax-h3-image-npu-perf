@@ -74,7 +74,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
+        for key in ("H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
                     "H3_ASCENDC_GATE", "H3_ASCENDC_PACK", "H3_ASCENDC_UNPACK", "H3_PAD_256",
                     "H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
@@ -98,6 +98,7 @@ def main():
         os.environ["H3_WAVE"] = str(wave)
         os.environ["H3_WAVE_WAIT_MS"] = str(wait)
         os.environ.setdefault("H3_PAIR_TEXT", "1")
+        os.environ["H3_FAST_SWIGLU"] = os.getenv("H3_FAST_SWIGLU", "0")
         os.environ["H3_CMO_PREFETCH"] = "0"
         os.environ["H3_FUSED_PNG"] = os.getenv("H3_FUSED_PNG", "0") if n == 2 else "0"
         for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_VAE_P2P"):
@@ -124,6 +125,10 @@ def main():
         os.environ[key] = os.getenv(key, "1") if os.environ[dependency] == "1" else "0"
     fuse = use_laser and os.environ["H3_QKV_PIPE"] == os.environ["H3_DIT_ROPE"] == "1"
     os.environ["H3_QKV_PACK_FUSE"] = os.getenv("H3_QKV_PACK_FUSE", "1") if fuse else "0"
+    sp = (wave >= 2 and os.environ["H3_CHAIN"] == os.environ["H3_QKV_PACK_FUSE"] == "1"
+          and os.environ["H3_ASCENDC_PACK"] == "1")
+    os.environ["H3_SP_HALF"] = os.getenv("H3_SP_HALF", "1") if sp else "0"
+    os.environ.setdefault("H3_LASER_HP", "0")
     os.environ["H3_GATE_OVERLAP"] = (
         os.getenv("H3_GATE_OVERLAP", "1")
         if n == 2 and chunks >= 2 and os.environ["H3_GATE_PAD"] == "1"
