@@ -42,7 +42,7 @@ def wrap_pack_forward(attn, impl, layer_index):
             and kw.get("sp_seq_lens") is None
             and not attn.attention.use_ring
             and attn.attention.effective_attention()[0] is impl
-            and x.ndim == 2 and 16384 <= len(x) <= 65535
+            and x.ndim == 2 and 16384 <= len(x) <= 98304
             and kw.get("packed_total") in (None, len(x))
             and isinstance(used, int) and 0 < used <= len(x) and cu is not None
         ):
@@ -126,7 +126,7 @@ def local_projection(layer, x):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     return (
-        len(x) <= 65536
+        len(x) <= 98304
         and x.shape[1] == 5376
         and x.is_contiguous()
         and layer.weight.shape == (10752, 5376)
@@ -202,7 +202,7 @@ def wrap_project(attn, apply_rope, notify, stream=None):
             or x.device.type != "npu"
             or x.dtype != torch.bfloat16
             or x.ndim != 2
-            or not 16384 <= len(x) <= 65535
+            or not 16384 <= len(x) <= 98304
             or rope_table is None
             or rope_table.shape != (len(x), 96)
             or rope_table.dtype != x.dtype

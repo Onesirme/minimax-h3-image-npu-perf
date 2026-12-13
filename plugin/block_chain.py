@@ -18,7 +18,7 @@ def gate_impl(native, optimized):
             or not r.is_contiguous()
             or r.ndim != 2
             or r.shape[1] != 5376
-            or not 1 <= len(r) <= 65535
+            or not 1 <= len(r) <= 98304
             or w.shape != (5376,)
             or not w.is_contiguous()
             or b.shape != r.shape
@@ -40,7 +40,7 @@ class Prepared(tuple):
 
 def can_gate(x):
     return (not torch.is_grad_enabled() and x.device.type == "npu" and x.dtype == torch.bfloat16
-            and x.ndim == 2 and x.shape[1] == 5376 and 16384 <= len(x) <= 65535
+            and x.ndim == 2 and x.shape[1] == 5376 and 16384 <= len(x) <= 98304
             and x.is_contiguous())
 
 

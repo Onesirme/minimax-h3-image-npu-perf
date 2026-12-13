@@ -153,7 +153,7 @@ class Launcher(unittest.TestCase):
             with self.subTest(wave=wave), patch.dict(os.environ, {"H3_WAVE": str(wave)}, clear=True), \
                     patch.object(sys, "argv", ["launch.py", "--dry-run"]), patch("builtins.print") as log:
                 launch.main()
-                self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 10", log.call_args.args[0])
+                self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 40", log.call_args.args[0])
                 self.assertEqual(os.environ["H3_HOST_LAYERS"], "0")
                 self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "4")
                 for flag in ("VISION_HOST", "ADALN_HOST", "CHAIN", "GATE_PAD", "GATE_OVERLAP",

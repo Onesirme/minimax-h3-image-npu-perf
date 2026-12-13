@@ -38,8 +38,8 @@ class WaveZeroOffload(unittest.TestCase):
         for row in grid.split(1):
             table.prepare(row)
         size = table.used
-        for batch in (2, 3):
-            for ids in ([0] * batch, [1, 0, 1][:batch]):
+        for batch in (2, 3, 5):
+            for ids in ([0] * batch, [1, 0, 1, 0, 1][:batch]):
                 x = grid[ids]
                 table.prepare(x)
                 for name, layer in layers.items():
@@ -53,7 +53,7 @@ class WaveZeroOffload(unittest.TestCase):
                     for actual, expected in zip(value.view(batch * 3, -1).chunk(int(name), -1),
                                                 native.view(batch * 3, -1).chunk(int(name), -1)):
                         self.assertTrue(torch.equal(actual, expected))
-        self.assertEqual((table.hits, table.misses, table.used), (4, 2, size))
+        self.assertEqual((table.hits, table.misses, table.used), (6, 2, size))
         mixed = torch.cat((grid, torch.zeros(1, 4)))
         table.prepare(mixed)
         self.assertEqual(table.misses, 3)
@@ -70,14 +70,14 @@ class WaveZeroOffload(unittest.TestCase):
         modules = {"vllm.model_executor.layers.linear": NS(UnquantizedLinearMethod=object),
                    "torch_npu": NS(), "dit_rope": NS(rotate_into=Mock())}
         with patch.dict(sys.modules, modules), patch.object(dit_io, "pipelined_qkv") as pipe:
-            for n in (16383, 16384, 33056, 49584, 65535, 65536, 65537):
+            for n in (16383, 16384, 33056, 49584, 65535, 65536, 66112, 82640, 98304, 98305):
                 x = Rows(ndim=2, device=dev, shape=(n, 5376), dtype=torch.bfloat16, is_contiguous=lambda: True)
                 table = NS(shape=(n, 96), device=dev, dtype=x.dtype, is_contiguous=lambda: True)
-                self.assertEqual(dit_io.local_projection(layer, x), n <= 65536)
-                self.assertEqual(block_chain.can_gate(x), 16384 <= n <= 65535)
+                self.assertEqual(dit_io.local_projection(layer, x), n <= 98304)
+                self.assertEqual(block_chain.can_gate(x), 16384 <= n <= 98304)
                 pipe.reset_mock()
                 attn._project_qkv(x, table)
-                self.assertEqual(pipe.called, 16384 <= n <= 65535)
+                self.assertEqual(pipe.called, 16384 <= n <= 98304)
 
     @torch.no_grad()
     def test_per_image_pack_scope(self):
@@ -97,7 +97,7 @@ class WaveZeroOffload(unittest.TestCase):
 
         attn = NS(forward=forward, attention=NS(use_ring=False, effective_attention=lambda: (impl,)))
         dit_io.wrap_pack_forward(attn, impl, 0)
-        for batch in (2, 3):
+        for batch in (2, 3, 5):
             observed.clear()
             branches = [NS(text_len=120-i, seq_len=16528, used_len=16504-i) for i in range(batch)]
             marker = image_wave._layout.set(image_wave.documents(branches, "cpu"))
@@ -130,3 +130,28 @@ class WaveZeroOffload(unittest.TestCase):
         states = image_wave.text_pair(pipe, parsed, image)
         self.assertEqual([s.flatten().tolist() for s, _ in states], [[1, 3], [2, 5, 9, 14], [6]])
         enc.load_to_device.assert_called_once()
+
+    def test_document_isolation(self):
+        def native(_, q, k, v, *, packed_total, max_seqlen, cu_seqlens):
+            self.assertEqual(len(q), packed_total)
+            self.assertEqual(cu_seqlens[1].item(), max_seqlen)
+            return q + v[:max_seqlen].sum()
+
+        attention = image_wave.isolated_attention(native)
+        for batch in (2, 3, 5):
+            branches = [NS(text_len=3+i, seq_len=12+i, used_len=10+i) for i in range(batch)]
+            plans = image_wave.documents(branches, "cpu")
+            marker = image_wave._layout.set(plans)
+            try:
+                for total, spans in plans.items():
+                    x = torch.arange(total).view(-1, 1)
+                    base = attention(None, x, x, x, num_requests=batch)
+                    for start, end, _, _ in spans:
+                        changed = x.clone()
+                        changed[start:end] += 1000
+                        out = attention(None, changed, changed, changed, num_requests=batch)
+                        self.assertTrue(torch.equal(out[:start], base[:start]))
+                        self.assertTrue(torch.equal(out[end:], base[end:]))
+                        self.assertFalse(torch.equal(out[start:end], base[start:end]))
+            finally:
+                image_wave._layout.reset(marker)

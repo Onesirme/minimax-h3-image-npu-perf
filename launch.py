@@ -83,7 +83,7 @@ def main():
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
         os.environ["H3_VISION_HOST"] = os.getenv("H3_VISION_HOST", "0" if layers else "1") if n == 2 else "0"
-        wait = int(os.getenv("H3_WAIT_MS", "10" if wave >= 2 else "35"))
+        wait = int(os.getenv("H3_WAIT_MS", "40" if wave >= 2 else "35"))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
         if chunks not in (1, 2, 3, 4) or (chunks > 1 and not can_chunk):
