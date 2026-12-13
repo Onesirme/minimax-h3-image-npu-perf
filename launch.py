@@ -99,7 +99,8 @@ def main():
         os.environ["H3_WAVE_WAIT_MS"] = str(wait)
         os.environ.setdefault("H3_PAIR_TEXT", "1")
         os.environ["H3_CMO_PREFETCH"] = "0"
-        for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P"):
+        os.environ["H3_FUSED_PNG"] = os.getenv("H3_FUSED_PNG", "0") if n == 2 else "0"
+        for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_VAE_P2P"):
             os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
         if wave >= 2:
             parallel += ["--max-num-seqs", str(wave), "--request-batch-max-wait-ms", str(wait)]

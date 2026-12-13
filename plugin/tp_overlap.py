@@ -38,6 +38,13 @@ def gate_enabled():
             and int(os.getenv("H3_REDUCE_CHUNKS", "12")) >= 2)
 
 
+def mem_probe(rank, stage):
+    allocated = torch.npu.memory_allocated()
+    reserved = torch.npu.memory_reserved()
+    print(f"[H3] mem_probe rank={rank} stage={stage} alloc={allocated/2**20:.0f}MiB "
+          f"res={reserved/2**20:.0f}MiB", flush=True)
+
+
 def warm_wave3_gate(args, chunks):
     """Compile the full and tail gate grids on the first solo 4K forward."""
     from gate_pad import padded_norm_into
@@ -120,7 +127,11 @@ def enable_overlap(pipeline, chunks):
                 args = ctx[1]()
                 if args is not None and len(args[0]) == len(x):
                     if warm_gate and len(x) < 32768:
-                        warm_gate = not warm_wave3_gate(args, chunks)
+                        if warm_wave3_gate(args, chunks):
+                            warm_gate = False
+                            mem_probe(pipeline._dit_rank, "warm_wave3_gate")
+                            torch.npu.empty_cache()
+                            mem_probe(pipeline._dit_rank, "after_empty_cache")
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
                                          actual, args, ctx[2])

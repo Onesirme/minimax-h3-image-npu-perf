@@ -77,7 +77,7 @@ def text_pair(pipeline, parsed, image):
     if os.getenv("H3_CHECK_TEXT") == "1" and not getattr(pipeline, "_h3_checked_text", False):
         for (state,_), item in zip(result,parsed):
             ref,_ = pipeline._encode_text(item['prompt'],[])
-            diff = (state.float()-ref.float()).abs().max().item()
+            diff = (state.float() - ref.to(state.device).float()).abs().max().item()
             print('text max_abs_diff',diff,flush=True)
             assert diff == 0, diff
         pipeline._h3_checked_text = True
@@ -104,7 +104,9 @@ def encode(pipeline, parsed, image, text):
 def denoise_pair(pipeline, parsed, image):
     from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
     device = pipeline.device
+    from tp_overlap import mem_probe
     texts = text_pair(pipeline, parsed, image)
+    mem_probe(pipeline._dit_rank, "text_encode_wave")
     branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
     sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)
     grid = torch.tensor(sigmas, device=device, dtype=torch.float32)
@@ -162,6 +164,18 @@ def register_pair():
     original = cls.forward
     if getattr(original, "_h3_pair", False):
         return
+
+    from tp_overlap import mem_probe
+    original_encode = cls._encode_text
+
+    @wraps(original_encode)
+    def encode_text(self, *args, **kwargs):
+        mem_probe(self._dit_rank, "before_text_encode")
+        result = original_encode(self, *args, **kwargs)
+        mem_probe(self._dit_rank, "text_encode")
+        return result
+
+    cls._encode_text = encode_text
 
     @wraps(original)
     @torch.no_grad()

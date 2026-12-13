@@ -22,7 +22,7 @@ import psutil
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r22b"))
+OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r22c"))
 MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
 REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
 SOLO_REF = OUT.parent / "v11_final_eval/v11_zh4k-001.png"
@@ -277,6 +277,8 @@ def hits():
         ("shared_encoder", "shared encoder batch="),
         ("text_exact", "text max_abs_diff 0.0"),
         ("fused_png", "fused_png_base64_ms="),
+        ("direct_png", "[H3] direct_png size="),
+        ("rgb_shm", "[H3] rgb_shm restored /dev/shm"),
         ("chunks8", "async TP2 all_reduce chunks=8"),
         ("gate_overlap4", "gate_overlap out_proj chunks=4"),
         ("gate_overlap8", "gate_overlap out_proj chunks=8"),
@@ -316,6 +318,9 @@ def main():
                   tokenizer_padded=pads, official_sim_15img_avg_ms=result["avg_ms_per_img"])
     result["fused_png_base64_ms"] = [float(ms) for ms in re.findall(
         r"fused_png_base64_ms=([0-9.]+)", LOG.read_text(errors="replace"))]
+    result["direct_png_ms"] = [dict(png_ms=float(p), base64_ms=float(b), total_ms=float(p)+float(b))
+                               for p, b in re.findall(r"png_ms=([0-9.]+) base64_ms=([0-9.]+)",
+                                                      LOG.read_text(errors="replace"))]
     RESULT.write_text(json.dumps(result, indent=2))
     print("RESULT_JSON:" + json.dumps(result))
 
@@ -340,7 +345,11 @@ def verify():
     assert h["fc1_zero_copy"] == h["pad_fc1"] and "zero_copy=False" not in text, h
     if os.getenv("H3_CHECK_TEXT") == "1":
         assert h["text_exact"], h
-    assert all(h[k] for k in ("chunks4", "gate_overlap4", "shared_encoder", "fused_png",
+    if os.getenv("H3_FUSED_PNG", "0") == "1":
+        assert h["fused_png"], h
+    else:
+        assert h["direct_png"] and not h["fused_png"], h
+    assert all(h[k] for k in ("chunks4", "gate_overlap4", "shared_encoder", "rgb_shm",
                               "config", "gate_off", "pad_fc1",
                               "chunks" + chunks, "gate_overlap" + chunks, "wave_qkv_pack")), h
     peak = r["peaks"]["overall"]

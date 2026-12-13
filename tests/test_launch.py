@@ -57,7 +57,7 @@ class Launcher(unittest.TestCase):
                         patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.direct_png._library") as png:
                     launch.main()
                     self.assertEqual(load.called, devices >= 2)
-                    self.assertEqual(png.called, devices >= 2)
+                    png.assert_not_called()
                     command = run.call_args.args[1]
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
                     self.assertEqual(command[command.index("--port")+1], "8000")
@@ -75,7 +75,8 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
                     self.assertEqual(os.environ["H3_CMO_PREFETCH"], "0")
                     self.assertNotIn("HCCL_OP_EXPANSION_MODE", os.environ)
-                    for flag in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P"):
+                    self.assertEqual(os.environ["H3_FUSED_PNG"], "0")
+                    for flag in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_VAE_P2P"):
                         self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE_WAIT_MS"], "250")
                     for flag in ("H3_ADALN_HOST", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC", "H3_ASCENDC"):

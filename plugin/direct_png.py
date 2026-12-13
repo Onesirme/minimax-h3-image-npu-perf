@@ -100,7 +100,7 @@ def _library():
 
 
 def fused(rgb):
-    if os.getenv('H3_FUSED_PNG','1') != '1' or not _is_rgb(rgb) or not rgb.flags.c_contiguous:
+    if os.getenv('H3_FUSED_PNG','0') != '1' or not _is_rgb(rgb) or not rgb.flags.c_contiguous:
         return None
     fn = _library()
     if fn is None:
@@ -122,6 +122,7 @@ def _restore_rgb(key, shape):
             data = mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)
     finally:
         os.unlink(path)
+    print(f"[H3] rgb_shm restored /dev/shm bytes={len(data)}", flush=True)
     return _RGB(np.ndarray(shape,dtype=np.uint8,buffer=data))
 
 
