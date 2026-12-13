@@ -45,9 +45,9 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 [测试方法、逐图延迟、显存和回归结果](experiments/v08/placement/README.md)。仅适用于 TP2、`H3_NZ=1`、`H3_WAVE=1` 的固定权重推理。保留原始去噪步数和精度。
 
-- `H3_ADALN_HOST=1`（**单图 TP2 默认开启**，设 `H3_ADALN_HOST=0` 可关闭）：按模型自带的固定 PDD 时间表预计算 51 个请求无关的 AdaLN 投影常量，并在复制至主机内存时**逐层即时释放 NPU 参数分片**（每 die 释放约 12.14 GiB 显存，避免启动瞬态显存尖峰；CPU 保留两份分片，双进程树总峰值 RSS 实测约 52.06 GiB，稳态 HBM 约 52.41 / 52.12 GiB/Die）。新时间嵌入会按需在主机分片上重新计算。
+- `H3_ADALN_HOST=1`（**单图 TP2 默认开启**，设 `H3_ADALN_HOST=0` 可关闭）：在 `FRACTAL_NZ` 权重转换**之前**按模型自带固定 PDD 时间表预计算 51 个请求无关的 AdaLN 投影常量，并在复制至主机内存时**逐层即时释放 NPU 参数分片**（每 die 释放约 12.14 GiB 显存并执行 `empty_cache()`，启动峰值 HBM 实测降至 62,619 / 62,325 MiB，稳态 HBM 约 52.63 / 52.34 GiB/Die，全进程树峰值 RSS 约 50.41–50.74 GiB）。新时间嵌入会按需在主机分片上重新计算。
 - `H3_REPLICATE=1`（默认关闭）：在每个 die 放置完整的图像输入、文本条件、时间输入与时间输出投影。每个 die 增加 57.45 MiB 权重，主干 Attention 与 MLP 继续使用 TP2。
-- **单核开发机实测（`taskset -c 0` 仿真受限宿主，5 合 1 默认配置：`VAE_SPLIT_LINEAR + VAE_FUSION + GATE_OVERLAP + QKV_PACK_FUSE + FAST_JSON + ADALN_HOST`）**：两张 4096×4096 请求客户端耗时 `14.195 s / 13.922 s`（均值 `14.058 s`，Engine `13.598 s`，VAE `0.570 s`，全进程树峰值 RSS `52.06 GiB`，稳态 HBM `52.41 / 52.12 GiB`）；640 核开发机 B1 实测 Engine `13.060 s`（较 v0.8 降 `-785 ms`）。正式平台成绩仍以官方评测日志为准。
+- **v1.1-pod-opt 开发机实测（`20261213_103115_codex-4_6540d2`，100% 纯 BF16）**：640 核客户端均值 `13.124 s/图`（Engine `13.010 s`，后处理仅 `45.8 ms`）；`taskset -c 0` 单核 + `Conc=5` 实测 `13.717 s/图`（5 图总墙时 `68.583 s`，全进程树峰值 RSS `50.74 GiB`，较 v1.0 降 `-6.57 GiB` 启动余量）；4K 输出相对 v1.0 基线 `PSNR = 55.61 / 56.42 dB`、`Cos = 0.999993`（均值差 `0.15–0.17 / 255`）。正式平台成绩仍以官方评测日志为准。
 
 ### v0.8 单图计算优化
 
@@ -156,7 +156,7 @@ TP2 默认启用 `H3_GATE_OVERLAP=1`。当 `H3_REDUCE_CHUNKS` 至少为 2 且 `H
 
 TP2 默认启用 `H3_VAE_SPLIT_LINEAR=1`。在 `H3_TILE_CHUNK=32`、`H3_TILE_BATCH=8` 时，VAE 每批最多解码 32 块，尾批为 28 或 29 块。关闭融合后，全部线性层按 8 块分组。关闭分批后，默认恢复原生 8 块解码。
 
-TP2 默认随分批启用 `H3_VAE_FUSION=1`。NPU BF16 无梯度解码使用 FP32 RMSNorm、QK 归一化与二维 RoPE 融合，并将 98 个线性层的权重转为 NZ 格式。输入、FF w1 和输出整批计算，QKV、注意力输出和 FF w2 按 8 块分组。
+TP2 默认随分批启用 `H3_VAE_FUSION=1` 与 `H3_VAE_FULL_BATCH=1`。NPU BF16 无梯度解码使用 FP32 RMSNorm、QK 归一化与二维 RoPE 融合，并将 98 个线性层的权重转为 NZ 格式；`H3_VAE_FULL_BATCH=1` 时对 8/28/29/32 批量全部直接走整批计算（不拆 8 块），设 `H3_VAE_FULL_BATCH=0` 可切回 QKV/注意力输出/FF w2 按 8 块分组且尾批回退原生的 0-diff 路径。
 
 启用 `H3_ADALN_HOST=1` 后，对两张公开 4K 样图进行 C=1 ABAB 测试，开关两组的 RGB 逐位一致（0 像素差异）。客户端平均耗时从 14.091 秒/图降至 13.820 秒/图（−270.5 ms/图），请求 HBM 峰值增加 2 MiB。
 
@@ -164,9 +164,11 @@ TP2 默认随分批启用 `H3_VAE_FUSION=1`。NPU BF16 无梯度解码使用 FP3
 
 TP2 使用 LASER 且 `H3_QKV_PIPE=1`、`H3_DIT_ROPE=1` 时默认启用 `H3_QKV_PACK_FUSE=1`，在投影流水线内完成 RoPE 和 LASER 输入打包。以 FP32 为参照，`H3_LASER=1` 的平均误差为 `mean_err=1.77e-5`，原生 BF16 FA 为 `mean_err=2.30e-5`。
 
-### 图片生成接口的 JSON 序列化
+### 图片生成接口的直出无损 PNG、异步后处理与 JSON 序列化
 
-TP2 默认启用 `H3_FAST_JSON=1`，使用 orjson，仅处理 `POST /v1/images/generations` 的标准 Base64 图片响应。保留原始图片字节和全部元数据。字段未知、Base64 校验失败或返回文件流时沿用原生路径。设置 `H3_FAST_JSON=0` 可关闭。
+- `H3_DIRECT_PNG=1`（TP2 默认开启，设 `0` 关闭）：仅对 `POST /v1/images/generations` 的无压缩 RGB PNG（`output_compression in (99, 100)`）走零拷贝 `memoryview` 无损 PNG 封装与 Base64 编码，自动调用系统 `libdeflate.so.0`（缺失回退 `zlib`）及 `pybase64`（缺失回退标准库 `base64`），输出逐像素无损且保留全部元数据；编辑接口及非 RGB/非 PNG 走原生路径。
+- `H3_ASYNC_POSTPROC=1`（TP2 默认开启，设 `0` 关闭）：将图片生成响应的 PNG/Base64/JSON 编码交由受 cgroup 配额约束的后台线程池（单核受限容器限 1 线程，多核限 2 线程）异步完成，不阻塞 ASGI 事件循环。
+- `H3_FAST_JSON=1`（TP2 默认开启，设 `0` 关闭）：使用 orjson，仅处理 `POST /v1/images/generations` 的标准 Base64 图片响应。保留原始图片字节和全部元数据。字段未知、Base64 校验失败或返回文件流时沿用原生路径。
 
 ## 验证记录
 

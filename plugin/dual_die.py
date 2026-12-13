@@ -73,6 +73,10 @@ def ensure_layout(self):
         if laser_io or dit_rope:
             from dit_io import install_io
             install_io(self.transformer, laser_io, dit_rope)
+        if os.getenv("H3_ADALN_HOST") == "1":
+            from dit_placement import install_table
+            self._h3_table = install_table(self.transformer)
+            torch.npu.empty_cache()
         count = 0
         for block in self.transformer.blocks:
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
@@ -86,9 +90,6 @@ def ensure_layout(self):
         if os.getenv("H3_VAE_FUSION") == "1" and not torch.is_grad_enabled():
             from vae_fusion import install_vae_fusion
             install_vae_fusion(self.vae)
-        if os.getenv("H3_ADALN_HOST") == "1":
-            from dit_placement import install_table
-            self._h3_table = install_table(self.transformer)
         if os.getenv("H3_REPLICATE") == "1":
             from dit_placement import replicate_small
             replicate_small(self.transformer)

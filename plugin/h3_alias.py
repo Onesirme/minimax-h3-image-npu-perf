@@ -7,7 +7,7 @@ import sys
 class ImageModelAlias:
     def __init__(self, app):
         self.app = app
-        if os.getenv("H3_FAST_JSON") == "1":
+        if os.getenv("H3_FAST_JSON") == "1" or os.getenv("H3_ASYNC_POSTPROC") == "1":
             from fast_json import install
 
             install(sys.modules.get("vllm_omni.entrypoints.openai.api_server"))

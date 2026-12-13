@@ -59,6 +59,7 @@ class Guards(unittest.TestCase):
             native.reset_mock()
 
     @torch.no_grad()
+    @patch.dict(os.environ, H3_VAE_FUSION="1", H3_VAE_FULL_BATCH="0")
     def test_only_full_batch_fuses(self):
         self.assertEqual(fusion._BATCHES, (32,))
         w1 = Mock(side_effect=lambda t: torch.cat((t, t), dim=-1))
@@ -78,6 +79,31 @@ class Guards(unittest.TestCase):
                 native.assert_called_once_with(x, None)
                 native.reset_mock()
             w1.assert_called_once()
+
+    @torch.no_grad()
+    def test_projection_batch_modes(self):
+        for flag, batches in (("0", (32,)), ("1", (8, 28, 29, 32))):
+            with patch.dict(os.environ, H3_VAE_FUSION="1", H3_VAE_FULL_BATCH=flag):
+                self.assertEqual(fusion._batches(), batches)
+                for size in batches:
+                    def project(width):
+                        return Mock(side_effect=lambda x: x.new_zeros((*x.shape[:2], width)))
+                    qkv, out, w1, w2 = map(project, (3072, 1024, 2048, 1024))
+                    norm = torch.nn.RMSNorm(1024)
+                    block = SimpleNamespace(forward=Mock(), norm1=norm, norm2=norm, scale1=1, scale2=1,
+                                            attn=SimpleNamespace(to_qkv=qkv, to_out=out),
+                                            ff=SimpleNamespace(w1=w1, w2=w2))
+                    with patch.object(fusion, "_split8", wraps=fusion._split8) as split, (
+                            patch.object(fusion, "_supported", return_value=True)
+                    ), patch.object(fusion, "_rms", side_effect=lambda x, w: x), (
+                            patch.object(fusion, "_qk_bnsd", create=True)
+                    ), patch.object(fusion.F, "scaled_dot_product_attention", side_effect=lambda q, k, v: v):
+                        fusion._install_block(block)
+                        block.forward(torch.zeros(size, 1, 1024), (None, None))
+                        self.assertEqual(split.call_count, 0 if flag == "1" else 3)
+                        for layer in (qkv, out, w1, w2):
+                            expected = [size] if flag == "1" or layer is w1 else [8] * 4
+                            self.assertEqual([c.args[0].size(0) for c in layer.call_args_list], expected)
 
     def test_full32_and_split8(self):
         names = ("x_embedder", "attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2", "proj_out")

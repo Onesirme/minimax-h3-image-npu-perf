@@ -25,6 +25,19 @@ class Launcher(unittest.TestCase):
             launch.main()
         self.assertEqual(exc.exception.code, 2)
 
+    def test_vae_full_batch(self):
+        for env, expected in (({}, "1"), ({"H3_VAE_FULL_BATCH": "0"}, "0"),
+                              ({"H3_VAE_FUSION": "1", "H3_VAE_FULL_BATCH": "1"}, "1"),
+                              ({"H3_VAE_FUSION": "0", "H3_VAE_FULL_BATCH": "1"}, "0"),
+                              ({"H3_VAE_SPLIT_LINEAR": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")):
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print"), (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                self.assertEqual(os.environ["H3_VAE_FULL_BATCH"], expected)
+        with patch.dict(os.environ, H3_VAE_FULL_BATCH="2", clear=True), patch.object(sys, "stderr"), (
+                patch.object(sys, "argv", ["launch.py", "--dry-run"])), self.assertRaises(SystemExit):
+            launch.main()
+
     def test_placement_flags(self):
         for env, expected in [({}, "1"), ({"H3_WAVE": "2"}, "0"),
                               ({"H3_NZ": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")]:
@@ -34,11 +47,6 @@ class Launcher(unittest.TestCase):
                 launch.main()
                 for flag in ("H3_ADALN_HOST", "H3_REPLICATE"):
                     self.assertEqual(os.environ[flag], expected)
-        with patch.dict(os.environ, {"H3_ADALN_HOST": "0"}, clear=True), \
-                patch.object(launch, "visible_count", return_value=2), \
-                patch.object(sys, "argv", ["launch.py", "--dry-run"]):
-            launch.main()
-            self.assertEqual(os.environ["H3_ADALN_HOST"], "0")
 
     def test_command(self):
         with tempfile.TemporaryDirectory(prefix="model with spaces ") as name:
@@ -62,8 +70,10 @@ class Launcher(unittest.TestCase):
                     for key in ("H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP"):
                         self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE"], "1")
-                    self.assertEqual(os.environ["H3_ADALN_HOST"], "1" if devices >= 2 else "0")
+                    for flag in ("H3_ADALN_HOST", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC"):
+                        self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_REPLICATE"], "0")
+                    self.assertNotIn("TASK_QUEUE_ENABLE", os.environ)
                     self.assertNotIn("--request-batch-max-wait-ms", command)
                     self.assertEqual(os.getenv("MINDIE_SD_FA_TYPE"),
                                      "ascend_laser_attention" if devices >= 2 else None)
@@ -73,6 +83,18 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(command[command.index("--num-gpus")+1], str(min(devices, 2)))
                     self.assertTrue(Path(os.environ["PYTHONPATH"], "h3_a3.py").exists())
                     self.assertFalse(any("quantization" in opt for opt in command))
+
+    def test_pod_overrides(self):
+        flags = ("H3_ADALN_HOST", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC")
+        for env in (dict.fromkeys(flags, "0"), {"H3_DEVICES": "4"}, {"H3_DEVICES": "1"}):
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print"), (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                for key in flags:
+                    self.assertEqual(os.environ[key], "0")
+        with patch.dict(os.environ, H3_ASYNC_POSTPROC="2", clear=True), patch.object(sys, "stderr"), (
+                patch.object(sys, "argv", ["launch.py", "--dry-run"])), self.assertRaises(SystemExit):
+            launch.main()
 
     def test_gate_overlap_controls(self):
         for env in ({"H3_GATE_OVERLAP": "0"}, {"H3_REDUCE_CHUNKS": "1"}, {"H3_GATE_PAD": "0"},

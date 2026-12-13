@@ -238,6 +238,21 @@ class SplitVAE(unittest.TestCase):
                 with vae_split.split_linear_decode(None, [], self.owner._decode_tile, 32, 8) as (_, batch):
                     self.assertEqual(batch, 8)
 
+    def test_full_batch_keeps_decode_unwrapped(self):
+        self.owner.decoder._h3_vae_fusion = True
+        fn = self.owner._decode_tile
+        with patch.dict(os.environ, H3_VAE_FUSION="1", H3_VAE_FULL_BATCH="1", H3_VAE_SPLIT_LINEAR="1"), (
+                patch.object(vae_split, "_eligible", return_value=(self.owner, self.layers))
+        ), patch.object(vae_split, "_Request", side_effect=AssertionError("unexpected wrapper")), torch.inference_mode():
+            with vae_split.split_linear_decode(None, [], fn, 32, 8) as (decode, batch):
+                self.assertIs(decode, fn)
+                self.assertEqual(batch, 32)
+                for size in (32, 29, 28):
+                    decode(self.z[:size])
+                self.assertTrue(all("forward" not in layer.__dict__ for layer in self.layers.values()))
+        self.assertEqual(self.owner.seen, [32, 29, 28])
+
+    @patch.dict(os.environ, H3_VAE_FULL_BATCH="0")
     def test_fusion_owns_projection_splits(self):
         decoder = self.owner.decoder
         decoder._h3_vae_fusion = decoder._h3_fusion_ready = True
