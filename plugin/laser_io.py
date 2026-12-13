@@ -68,7 +68,7 @@ def laser_prepacked(qh, kh, vh, total, used, scale, block=64):
     return unpack(out, total, block)
 
 @triton.jit
-def _pack_v_chunk(X, Y, start, used, padded: tl.constexpr, BLOCK: tl.constexpr):
+def _pack_v_chunk(X, Y, start, used, padded, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     h = pid % 28
     t = start + (pid // 28) * BLOCK + tl.arange(0, BLOCK)

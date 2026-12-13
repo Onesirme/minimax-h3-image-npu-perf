@@ -46,7 +46,7 @@ def _rotate_store(a, b, z, Table, Y, t, valid, dst, lane, tail):
 
 
 @triton.jit
-def _rotate_pack_into(X, Table, Y, start, used, padded: tl.constexpr):
+def _rotate_pack_into(X, Table, Y, start, used, padded):
     local = tl.program_id(0)
     t = start + local
     head = tl.arange(0, 28)
