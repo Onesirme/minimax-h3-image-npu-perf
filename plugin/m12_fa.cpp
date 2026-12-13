@@ -344,13 +344,275 @@ __global__ __aicore__ void m12d_2q_pp(GM_ADDR q_addr, GM_ADDR k_addr, GM_ADDR v_
     ALLBAR;
 }
 
+namespace m14 {
+constexpr uint32_t Slots = 4;
+template<int W, bool maximum>
+__aicore__ inline void reduceTree32(H dst, H x, H tmp) {
+    constexpr int T = W / 128;
+    constexpr int count = (T - 2) * RH * D;
+    if constexpr (maximum) Max(tmp, x, x[2 * RH * D], count);
+    else Add(tmp, x, x[2 * RH * D], count);
+    VBAR;
+    auto other = tmp[RH * D];
+    if constexpr (maximum) Max(tmp, tmp, other, RH * D);
+    else Add(tmp, tmp, other, RH * D);
+    VBAR;
+    if constexpr (maximum) WholeReduceMax(dst, tmp, 128, RH, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+    else WholeReduceSum(dst, tmp, 128, RH, 1, 1, 8);
+    VBAR;
+}
+
+template<int W>
+__aicore__ inline void loadStrided32(H xSlot, GlobalTensor<half> scBase, uint32_t qi, uint32_t sub, uint32_t hi) {
+    constexpr int T = W / 128;
+    constexpr uint32_t L1 = D * W;
+    uint32_t rowOff = (sub * R + hi * RH) * D;
+    auto src = scBase[qi * L1 + rowOff];
+    DataCopy(xSlot, src, DataCopyParams{T, 256, 768, 0});
+
+}
+
+template<int W>
+__aicore__ inline void storeStrided32(GlobalTensor<half> prBase, H xSlot, uint32_t qi, uint32_t sub, uint32_t hi) {
+    constexpr int T = W / 128;
+    constexpr uint32_t L1 = D * W;
+    uint32_t rowOff = (sub * R + hi * RH) * D;
+    auto dst = prBase[qi * L1 + rowOff];
+    DataCopy(dst, xSlot, DataCopyParams{T, 256, 0, 768});
+
+}
+
+template<int W, class PartialT>
+__global__ __aicore__ void m14_3q(GM_ADDR q_addr, GM_ADDR k_addr, GM_ADDR v_addr,
+                                      GM_ADDR out_addr, GM_ADDR ws, uint32_t s, uint32_t stride_s, uint32_t heads) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    Res res;
+    uint32_t core = GetBlockIdx(), sub = 0;
+    if constexpr (g_coreType == AscendC::AIV) {
+        core /= GetSubBlockNum();
+        sub = GetSubBlockIdx();
+    }
+    constexpr uint32_t M_BLK = 3 * D;
+    constexpr uint32_t L1 = D * W, L2 = 3 * L1;
+    constexpr uint32_t O1 = D * D, O2 = 3 * O1;
+    auto base = ws + core * Slots * (4 * L2 + 4 * O2);
+    GlobalTensor<half> scores, probs, V;
+    GlobalTensor<PartialT> partial;
+    GlobalTensor<B> Q, K, Y;
+    scores.SetGlobalBuffer((__gm__ half*)base);
+    probs.SetGlobalBuffer((__gm__ half*)(base + 2 * Slots * L2));
+    partial.SetGlobalBuffer((__gm__ PartialT*)(base + 4 * Slots * L2));
+    Q.SetGlobalBuffer((__gm__ B*)q_addr);
+    K.SetGlobalBuffer((__gm__ B*)k_addr);
+    V.SetGlobalBuffer((__gm__ half*)v_addr);
+    Y.SetGlobalBuffer((__gm__ B*)out_addr);
+
+    uint32_t nq2 = (s + M_BLK - 1) / M_BLK;
+    // Split the incomplete final core round into individual 128-row Q tiles.
+    uint32_t first = heads * nq2 / GetBlockNum() * GetBlockNum();
+    uint32_t last = first + (heads * nq2 - first) * 3;
+    uint32_t nk = (s + W - 1) / W;
+
+    if constexpr (g_coreType == AscendC::AIC) {
+        for (int i = 0; i < 8; ++i) {
+            SetFlag<HardEvent::M_MTE1>(i);
+            SetFlag<HardEvent::MTE1_MTE2>(i);
+        }
+        for (int i = 0; i < 2; ++i) SetFlag<HardEvent::FIX_M>(i);
+        Gemm::Block::BlockPingPongState state;
+        HmQK qk;
+        HmPVT<PartialT> pv;
+        qk.SetPingPongState(&state);
+        pv.SetPingPongState(&state);
+        qk.init(res, D, D, M_BLK, D, W, 0);
+        pv.init(res, D, D, W, 98304, 2, W, D);
+        GlobalTensor<int32_t> table;
+        Arch::CrossCoreFlag ready{1};
+        uint32_t page = W, group = 1;
+        for (uint32_t task = core; task < last; task += GetBlockNum()) {
+            bool split = task >= first;
+            uint32_t idx = split ? first + (task - first) / 3 : task;
+            uint32_t head = idx / nq2;
+            uint32_t row = idx % nq2 * M_BLK + (split ? (task - first) % 3 * D : 0);
+            if (row >= s) continue;
+            uint32_t start = head * stride_s * D;
+            uint32_t m = min(split ? D : M_BLK, s - row);
+            auto q = Q[start + row * D];
+            qk.loadQGM(q, Row(m, D), m, group, s * D, D);
+            for (uint32_t j = 0; j < nk + Lead; ++j) {
+                if (j < nk) {
+                    uint32_t n = min(uint32_t(W), s - j * W);
+                    qk(q, K[start], scores[j % Slots * L2], table, Row(m, D), Col(D, n), Row(m, n, W),
+                       GemmCoord{m, n, D}, j, nk, page, D);
+                    if (j + 1 == nk) SetFlag<HardEvent::MTE1_MTE2>(3);
+                    CrossCoreSetFlag<2, PIPE_FIX>(0);
+                }
+                if (j >= Lead) {
+                    uint32_t a = j - Lead;
+                    uint32_t n = min(uint32_t(W), s - a * W);
+                    pv(probs[a % Slots * L2], V[start], partial[a % Slots * O2], table, Row(m, n, W), Row(n, D),
+                       Row(m, D), GemmCoord{m, D, n}, a, nk, page, s, D, 1, ready);
+                    CrossCoreSetFlag<2, PIPE_FIX>(2);
+                }
+            }
+        }
+        for (int i = 0; i < 8; ++i) {
+            WaitFlag<HardEvent::M_MTE1>(i);
+            WaitFlag<HardEvent::MTE1_MTE2>(i);
+        }
+        for (int i = 0; i < 2; ++i) WaitFlag<HardEvent::FIX_M>(i);
+    } else {
+        // UB: 96 KiB accumulators, ping-pong scores reused for partials and FP32 cast.
+        auto acc = res.ubBuf.GetBufferByByte<float>(0);
+        auto x0 = res.ubBuf.GetBufferByByte<half>(98304);
+        auto x1 = res.ubBuf.GetBufferByByte<half>(131072);
+        auto tmp_o = res.ubBuf.GetBufferByByte<float>(147456);
+        auto tmp_h = res.ubBuf.GetBufferByByte<half>(163840);
+        auto row_h = res.ubBuf.GetBufferByByte<half>(180224);
+        auto bcast_h = row_h[RH];
+        auto cur_f = res.ubBuf.GetBufferByByte<float>(184384);
+        auto broad = res.ubBuf.GetBufferByByte<float>(189184);
+        auto st = res.ubBuf.GetBufferByByte<float>(184576);
+
+        constexpr int T = W / 128;
+
+        for (uint32_t task = core; task < last; task += GetBlockNum()) {
+            bool split = task >= first;
+            uint32_t idx = split ? first + (task - first) / 3 : task;
+            uint32_t head = idx / nq2;
+            uint32_t row = idx % nq2 * M_BLK + (split ? (task - first) % 3 * D : 0);
+            if (row >= s) continue;
+            uint32_t start = head * stride_s * D;
+            uint32_t m = min(split ? D : M_BLK, s - row);
+            uint32_t qCount = (m+D-1)/D;
+            uint32_t chunks = qCount * 2U;
+            Duplicate(st, NEG, 3*R); Duplicate(st[3*R], 0.f, 3*R); Duplicate(acc, 0.f, 3*R*D);
+            ALLBAR;
+            for (uint32_t j = 0; j < nk + Lead; ++j) {
+                if (j < nk) {
+                    CrossCoreWaitFlag(0);
+                    uint32_t valid = min(uint32_t(W), s - j * W);
+                    auto scBase = scores[j % Slots * L2];
+                    auto prBase = probs[j % Slots * L2];
+
+                    // Preload chunk 0 into x0
+                    loadStrided32<W>(x0, scBase, 0, sub, 0);
+                    SetFlag<HardEvent::MTE2_V>(0);
+
+                    for (uint32_t c = 0; c < chunks; ++c) {
+                        uint32_t sl = c & 1U;
+                        uint32_t nx = sl ^ 1U;
+                        uint32_t qi = c >> 1U;
+                        uint32_t hi = c & 1U;
+                        auto xCur = sl ? x1 : x0;
+                        auto xNxt = nx ? x1 : x0;
+
+                        // Overlap MTE2 load of chunk c+1 with Vector compute of chunk c!
+                        if (c + 1U < chunks) {
+                            if (c >= 1U) {
+                                WaitFlag<HardEvent::MTE3_MTE2>(nx);
+                                WaitFlag<HardEvent::V_MTE2>(nx);
+                            }
+                            loadStrided32<W>(xNxt, scBase, (c + 1U) >> 1U, sub, (c + 1U) & 1U);
+                            SetFlag<HardEvent::MTE2_V>(nx);
+                        }
+
+                        WaitFlag<HardEvent::MTE2_V>(sl);
+                        if (valid < W) {
+                            for (uint32_t t = valid / 128; t < T; ++t) {
+                                uint32_t col = t * 128;
+                                uint32_t d = valid > col ? valid - col : 0;
+                                uint64_t mask[2] = {d < 64 ? ~uint64_t(0) << d : 0,
+                                                    d < 64 ? ~uint64_t(0) : ~uint64_t(0) << (d - 64)};
+                                Duplicate(xCur[t * RH * D], half(NEG), mask, RH, 1, 8);
+                            }
+                            VBAR;
+                        }
+                        auto mxCur = st[((j & 1) ? 15 : 0) * R + qi * R + hi * RH];
+                        auto mxNext = st[((j & 1) ? 0 : 15) * R + qi * R + hi * RH];
+                        auto sumCur = st[(3+qi)*R][hi * RH];
+                        auto alCur = st[(6+qi*3)*R][(j % 3) * R + hi * RH];
+
+                        reduceTree32<W, true>(row_h, xCur, tmp_h);
+                        Cast(cur_f, row_h, RoundMode::CAST_NONE, RH); VBAR;
+                        Max(mxNext, cur_f, mxCur, RH); VBAR;
+                        Sub(alCur, mxCur, mxNext, RH);
+                        Cast(row_h, mxNext, RoundMode::CAST_RINT, RH); VBAR;
+                        Exp(alCur, alCur, RH);
+                        Brcb(bcast_h, row_h, 4, {1, 8}); VBAR;
+                        for (int t = 0; t < T; ++t)
+                            Sub(xCur[t * RH * D], xCur[t * RH * D], bcast_h, 128, RH, BinaryRepeatParams{1, 1, 0, 8, 8, 1});
+                        VBAR;
+                        Exp(xCur, xCur, RH * W); VBAR;
+
+                        SetFlag<HardEvent::V_MTE3>(sl);
+                        WaitFlag<HardEvent::V_MTE3>(sl);
+                        storeStrided32<W>(prBase, xCur, qi, sub, hi);
+                        SetFlag<HardEvent::MTE3_MTE2>(sl);
+
+                        reduceTree32<W, false>(row_h, xCur, tmp_h);
+                        Cast(cur_f, row_h, RoundMode::CAST_NONE, RH);
+                        Mul(sumCur, sumCur, alCur, RH); VBAR;
+                        Add(sumCur, sumCur, cur_f, RH); VBAR;
+                        SetFlag<HardEvent::V_MTE2>(sl);
+                    }
+                    // Drain final two slots (chunks are paired, so both 0 and 1 were used!)
+                    WaitFlag<HardEvent::MTE3_MTE2>(0);
+                    WaitFlag<HardEvent::V_MTE2>(0);
+                    WaitFlag<HardEvent::MTE3_MTE2>(1);
+                    WaitFlag<HardEvent::V_MTE2>(1);
+                    CrossCoreSetFlag<2, PIPE_MTE3>(1);
+                }
+                if (j >= Lead) {
+                    uint32_t a = j - Lead;
+                    auto pin = res.ubBuf.GetBufferByByte<half>(98304);
+                    auto pBase = partial[a % Slots * O2];
+                    CrossCoreWaitFlag(2);
+                    DataCopy(pin, pBase[sub * R * D], DataCopyParams{uint16_t(qCount), 512, 512, 0});
+                    for (uint32_t i = 0; i < qCount; ++i)
+                        Brcb(broad[i * R * 8], st[(6 + i * 3 + a % 3) * R], 8, {1, 8});
+                    VBAR;
+                    for (int c = 0; c < 128; c += 64)
+                        Mul(acc[c], acc[c], broad, 64, qCount * R, BinaryRepeatParams{1, 1, 0, 16, 16, 1});
+                    fence<HardEvent::MTE2_V>();
+                    for (uint32_t i = 0; i < qCount; ++i) {
+                        Cast(tmp_o, pin[i * R * D], RoundMode::CAST_NONE, R * D); VBAR;
+                        Add(acc[i * R * D], acc[i * R * D], tmp_o, R * D); VBAR;
+                    }
+                    fence<HardEvent::V_MTE2>();
+                }
+            }
+            for (uint32_t i = 0; i < qCount; ++i) {
+                auto acc0 = acc[i * R * D];
+                auto sum0 = st[(3 + i) * R];
+                auto dst = res.ubBuf.GetBufferByByte<B>(98304);
+                Brcb(broad, sum0, 8, {1, 8}); VBAR;
+                for (int c = 0; c < 128; c += 64)
+                    Div(acc0[c], acc0[c], broad, 64, R, BinaryRepeatParams{1, 1, 0, 16, 16, 1});
+                VBAR;
+                Cast(dst, acc0, RoundMode::CAST_RINT, R * D); fence<HardEvent::V_MTE3>();
+                if (m > i * D + sub * R) {
+                    uint32_t nr = min(R, m - i * D - sub * R);
+                    DataCopyParams cfg{uint16_t(nr), uint16_t(D / 16), 0, uint16_t((heads - 1) * (D / 16))};
+                    DataCopy(Y[(row + i * D + sub * R) * heads * D + head * D], dst, cfg);
+                }
+                fence<HardEvent::MTE3_V>();
+            }
+            fence<HardEvent::MTE3_MTE2>();
+        }
+    }
+    ALLBAR;
+}
+} // namespace m14
+
 extern "C" int m10cores() {
     return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 }
 extern "C" int m10(void* stream, uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* y, uint8_t* ws,
                    int s, int stride_s, int heads, int w) {
     int cores = m10cores();
-    if (w == 5512) m12d_2q_pp<512, B, true><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
+    if (w == 35123) m14::m14_3q<512, half><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
+    else if (w == 5512) m12d_2q_pp<512, B, true><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
     else if (w == 6512) m12d_2q_pp<512, half, true><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
     else m12d_2q_pp<512, float, true><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
     return 0;

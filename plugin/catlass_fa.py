@@ -1,4 +1,4 @@
-"""Opt-in M12d 2-Q L1-reuse Head-Major FlashAttention (BNSD -> direct BSND)."""
+"""Opt-in M14c 3-Q L1-reuse Head-Major FlashAttention (BNSD -> direct BSND)."""
 import fcntl
 import hashlib
 import importlib.util
@@ -68,7 +68,7 @@ def load(build=False):
 
 
 def run_bsnd(q, k, v_fp16, out_bsnd, used):
-    """Run M12d BNSD -> direct BSND into out_bsnd[:used] (shape [used, 28, 128])."""
+    """Run dense BNSD -> direct BSND into out_bsnd[:used] (shape [used, 28, 128])."""
     import torch
     lib = load()
     if lib is None:
@@ -78,13 +78,14 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
     cores = lib.cores()
     dev = q.device
     ws = _ws.get(dev)
-    need = cores * 3 * (4 * (2 * 128 * 512) + 4 * (2 * 128 * 128))
+    mode = int(os.getenv("H3_M12_MODE", "35123"))
+    q_blocks, slots = (3, 4) if mode == 35123 else (2, 3)
+    need = cores * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws
-    mode = int(os.getenv("H3_M12_MODE", "6512"))
     lib.launch((q, k, v_fp16, out_bsnd, ws), int(used), int(stride_s), int(heads), mode)
     if (used, stride_s, mode) not in _seen:
-        print(f"[H3] M12d FA active used={used} stride={stride_s} heads={heads} cores={cores} mode={mode}", flush=True)
+        print(f"[H3] M12 FA active used={used} stride={stride_s} heads={heads} cores={cores} mode={mode}", flush=True)
         _seen.add((used, stride_s, mode))
     return True

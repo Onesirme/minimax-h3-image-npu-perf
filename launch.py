@@ -79,7 +79,7 @@ def main():
                     "H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
                     "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP", "H3_ADALN_HOST", "H3_REPLICATE",
-                    "H3_VAE_SPLIT_LINEAR", "H3_VAE_FUSION", "H3_VAE_FULL_BATCH",
+                    "H3_VAE_SPLIT_LINEAR", "H3_VAE_FUSION", "H3_VAE_FULL_BATCH", "H3_VAE_SWIGLU",
                     "H3_FAST_JSON", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC"):
             if os.getenv(key, "1") not in ("0", "1"):
                 p.error(f"{key} must be 0 or 1")
