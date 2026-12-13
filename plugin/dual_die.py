@@ -4,6 +4,8 @@ import os
 
 import torch
 
+from vae_split import split_linear_decode
+
 
 def pack_host(block, pin=False):
     """Rebase dense frozen CPU parameters onto one aligned backing store.
@@ -135,12 +137,7 @@ def tp2_tiles(vae, chunk, batch=1):
     """Overlap one TP2 gather with the next chunk of native tile decodes."""
     native = vae._run_tiles
 
-    @wraps(native)
-    def run(tiles, fn, group):
-        world, rank = vae._group_world(group)
-        if (world != 2 or len(tiles) < 2 or hasattr(fn, "map")
-                or getattr(fn, "__name__", None) != "_decode_tile" or torch.is_grad_enabled()):
-            return native(tiles, fn, group)
+    def transfer(tiles, fn, group, rank, batch):
         total = len(tiles)
         result = [None] * total
         pending = None
@@ -189,5 +186,14 @@ def tp2_tiles(vae, chunk, batch=1):
             if pending is not None:
                 finish(pending)
         return result
+
+    @wraps(native)
+    def run(tiles, fn, group):
+        world, rank = vae._group_world(group)
+        if (world != 2 or len(tiles) < 2 or hasattr(fn, "map")
+                or getattr(fn, "__name__", None) != "_decode_tile" or torch.is_grad_enabled()):
+            return native(tiles, fn, group)
+        with split_linear_decode(vae, tiles, fn, chunk, batch) as (decode, active_batch):
+            return transfer(tiles, decode, group, rank, active_batch)
 
     return run
