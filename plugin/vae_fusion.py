@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 # Also used by the separate split-linear plugin when both paths are installed.
 EXACT_FULL32_SUFFIXES = ("x_embedder", "ff.w1", "proj_out")
-_BATCHES = (8, 28, 29, 32)
+_BATCHES = (32,)
 _EPS = 1e-5
 
 try:

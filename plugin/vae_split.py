@@ -170,7 +170,9 @@ class _Request:
     def decode(self, z):
         if self.active or threading.get_ident() != self.thread:
             return self.fn(z)
-        if self.fallback or tuple(z.shape) not in ((32, 24, 1, 16, 16), (29, 24, 1, 16, 16), (28, 24, 1, 16, 16)):
+        if len(z) != 32:
+            return self.native8(z)
+        if self.fallback or tuple(z.shape) != (32, 24, 1, 16, 16):
             self.fallback = True
             return self.native8(z)
         self.batches.append(z.shape[0])
