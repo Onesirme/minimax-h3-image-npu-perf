@@ -1,4 +1,4 @@
-"""Align local BF16 projection rows, keeping logical TP and attention sizes."""
+"""Align only the FC1 gate output. Tail padding helpers are for Tier-0 comparisons."""
 from functools import wraps
 import os
 
@@ -58,8 +58,11 @@ def wrap_fc1(layer):
             return native(x)
         padded = getattr(x, "_h3_fc1_padded", None)
         if padded is None:
-            padded = cat_rows(x)
-        report("fc1", len(x))
+            return native(x)
+        if "fc1" not in _seen:
+            print(f"[H3] pad256 active fc1 rows={len(x)} padded={len(padded)} "
+                  f"zero_copy={x.data_ptr() == padded.data_ptr()}", flush=True)
+            _seen.add("fc1")
         y = torch.mm(padded, layer.weight.t())[:len(x)]
         return (y, None) if layer.return_bias else y
 

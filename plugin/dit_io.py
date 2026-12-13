@@ -168,12 +168,8 @@ def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None, 
     main = torch.npu.current_stream(x.device)
     total = len(x)
     size = (total + 1023) // 1024 * 256
-    import pad256
-    pad = pad256.enabled(x)
     if packed is None:
-        packed = x.new_empty((pad256.aligned(total) if pad else total, 10752))
-    storage = packed
-    packed = storage[:total]
+        packed = x.new_empty((total, 10752))
     q, k, v = packed.view(total, 84, 128).chunk(3, dim=1)
     qh = x.new_empty((1, 28, (total + 255) // 256 * 256, 128))
     kh = x.new_empty((1, 28, (used + 255) // 256 * 256, 128))
@@ -181,10 +177,7 @@ def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None, 
     try:
         for start in range(0, total, size):
             rows = slice(start, min(start + size, total))
-            if pad and rows.stop == total:
-                pad256.mm_tail(x[rows], weight, storage[start:], "qkv")
-            else:
-                torch.mm(x[rows], weight.t(), out=packed[rows])
+            torch.mm(x[rows], weight.t(), out=packed[rows])
             side.wait_stream(main)
             with torch.npu.stream(side):
                 count = min(size, qh.shape[2] - start)

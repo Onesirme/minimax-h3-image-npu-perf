@@ -254,6 +254,8 @@ def hits():
         ("pad_qkv", "pad256 active qkv"),
         ("pad_out", "pad256 active out_proj"),
         ("pad_fc1", "pad256 active fc1"),
+        ("fc1_zero_copy", "zero_copy=True"),
+        ("config", "ascendc gate=0 pack=1 unpack=0 pad256=1"),
         ("pad_fc2", "pad256 active fc2"),
         ("chunks4", "async TP2 all_reduce chunks=4"),
         ("chunks8", "async TP2 all_reduce chunks=8"),
@@ -312,7 +314,9 @@ def verify():
     chunks = os.getenv("H3_REDUCE_CHUNKS", "8")
     assert r["hits"] == h and not h["gate_norm"] and not h["unpack"], h
     assert bool(h["qkv_pack"]) == (os.getenv("H3_ASCENDC_PACK", "1") == "1"), h
-    assert all(h[k] for k in ("gate_off", "pad_fc1", "pad_fc2", "pad_qkv", "pad_out",
+    assert not any(h[k] for k in ("pad_fc2", "pad_qkv", "pad_out")), h
+    assert h["fc1_zero_copy"] == h["pad_fc1"] and "zero_copy=False" not in text, h
+    assert all(h[k] for k in ("config", "gate_off", "pad_fc1",
                               "chunks" + chunks, "gate_overlap" + chunks, "wave_qkv_pack")), h
     peak = r["peaks"]["overall"]
     assert max(peak["die0_mib"], peak["die1_mib"]) < 61.5 * 1024 and peak["rss_gib"] < 56, peak

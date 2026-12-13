@@ -38,6 +38,22 @@ class Pad256(unittest.TestCase):
         pad256.wrap_fc1(layer)
         self.assertEqual(layer.forward(r), "native")
 
+    def test_fc1_only_uses_gate_storage(self):
+        r = torch.ones(7, 5376)
+        y = pad256.gate_output(r)
+        y.copy_(r)
+        layer = NS(weight=NS(shape=(14336, 5376), dtype=r.dtype, t=Mock()), bias=None,
+                   forward=Mock(return_value="native"), return_bias=True)
+        pad256.wrap_fc1(layer)
+        with (patch.object(pad256, "enabled", return_value=True),
+                patch.object(torch, "mm", return_value=torch.ones(256, 3)) as mm):
+            self.assertEqual(layer.forward(r), "native")
+            out, bias = layer.forward(y)
+            self.assertEqual(tuple(out.shape), (7, 3))
+            self.assertIsNone(bias)
+            self.assertIs(mm.call_args.args[0], y._h3_fc1_padded)
+            self.assertEqual(mm.call_args.args[0].data_ptr(), y.data_ptr())
+
     def test_shared_pack_tail(self):
         x = torch.ones(31, 2)
         packed = torch.zeros(100, 3)
