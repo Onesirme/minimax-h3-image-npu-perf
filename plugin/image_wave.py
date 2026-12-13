@@ -2,6 +2,7 @@
 from contextvars import ContextVar
 from functools import wraps
 import os
+import time
 
 import torch
 
@@ -129,9 +130,15 @@ def denoise_pair(pipeline, parsed, image):
     from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
     device = pipeline.device
     from tp_overlap import mem_probe
+    _st = os.getenv("H3_STAGE_TIME") == "1" and pipeline._dit_rank == 0
+    _t0 = time.perf_counter() if _st else 0.0
     texts = text_pair(pipeline, parsed, image)
+    if _st: torch.npu.synchronize()
+    _t1 = time.perf_counter() if _st else 0.0
     mem_probe(pipeline._dit_rank, "text_encode_wave")
     branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
+    if _st: torch.npu.synchronize()
+    _t2 = time.perf_counter() if _st else 0.0
     sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)
     grid = torch.tensor(sigmas, device=device, dtype=torch.float32)
     delta = grid[:-1] - grid[1:]
@@ -160,6 +167,10 @@ def denoise_pair(pipeline, parsed, image):
     table = getattr(pipeline, "_h3_table", None)
     if table is not None:
         table.finish()
+    if _st:
+        torch.npu.synchronize()
+        _t3 = time.perf_counter()
+        print(f"[H3] stage_time B={batch} text={(_t1-_t0)*1000:.1f}ms enc={(_t2-_t1)*1000:.1f}ms dit={(_t3-_t2)*1000:.1f}ms", flush=True)
     return rows
 
 
@@ -225,6 +236,8 @@ def register_pair():
             return [original(self, s) for s in singles]
         print(f"[H3] paired DiT: requests={len(parsed)} steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
         rows = denoise_pair(self, parsed, image)
+        _stv = os.getenv("H3_STAGE_TIME") == "1" and self._dit_rank == 0
+        _tv0 = time.perf_counter() if _stv else 0.0
         token = wave_p2p.set(os.getenv('H3_VAE_P2P','1') == '1')
         try:
             outputs = [image.DiffusionOutput(output=decode(self,r,p,image)) for r,p in zip(rows,parsed)]
@@ -232,6 +245,8 @@ def register_pair():
                 torch.npu.current_stream().synchronize()
         finally:
             wave_p2p.reset(token)
+        if _stv:
+            print(f"[H3] stage_time B={len(parsed)} vae_d2h={(time.perf_counter()-_tv0)*1000:.1f}ms", flush=True)
 
         return outputs
 

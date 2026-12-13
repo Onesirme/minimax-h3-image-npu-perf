@@ -24,7 +24,7 @@ def p2p_chunks(rows, is_fc2=False):
         return int(os.getenv("H3_P2P_CHUNKS_B1", "2"))
     if rows <= 35000:
         key = "H3_P2P_CHUNKS_B2_FC2" if is_fc2 else "H3_P2P_CHUNKS_B2_OUT"
-        return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "4")))
+        return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "3")))
     key = "H3_P2P_CHUNKS_B3_FC2" if is_fc2 else "H3_P2P_CHUNKS_B3_OUT"
     return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
 

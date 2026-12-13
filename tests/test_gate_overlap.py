@@ -92,7 +92,7 @@ if __name__ == '__main__':
         from tp_overlap import p2p_chunks, project_gated_p2p
 
         self.assertEqual(p2p_chunks(16528), 2)
-        self.assertEqual(p2p_chunks(33280), 4)
+        self.assertEqual(p2p_chunks(33280), 3)
         self.assertEqual(p2p_chunks(49664), 4)
         x = torch.zeros(512, 4)
         idx = torch.zeros(512, dtype=torch.int32)
