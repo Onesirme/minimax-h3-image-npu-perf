@@ -22,7 +22,7 @@ import psutil
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r21"))
+OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r22"))
 MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
 REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
 SOLO_REF = OUT.parent / "v11_final_eval/v11_zh4k-001.png"
@@ -258,6 +258,11 @@ def hits():
         ("config", "ascendc gate=0 pack=1 unpack=0 pad256=1"),
         ("pad_fc2", "pad256 active fc2"),
         ("chunks4", "async TP2 all_reduce chunks=4"),
+        ("chunks12", "async TP2 all_reduce chunks=12"),
+        ("gate_overlap12", "gate_overlap out_proj chunks=12"),
+        ("shared_encoder", "shared encoder batch="),
+        ("text_exact", "text max_abs_diff 0.0"),
+        ("fused_png", "fused_png_base64_ms="),
         ("chunks8", "async TP2 all_reduce chunks=8"),
         ("gate_overlap4", "gate_overlap out_proj chunks=4"),
         ("gate_overlap8", "gate_overlap out_proj chunks=8"),
@@ -302,21 +307,24 @@ def verify():
     r = json.loads(RESULT.read_text())
     assert r["server_cpu"] == r["client_cpu"] == [0] and not r["leftover"]
     assert sorted(x["request"] for x in r["completion"]) == list(range(1, 16))
-    assert sum(r["grouping"]) == 15 and max(r["grouping"]) <= 3
+    assert r["grouping"] == [3] * 5, r["grouping"]
     assert r["official_sim_15img_avg_ms"] == r["formal_seconds"] * 1000 / 15 > 0
     assert PNG.is_file() and r["solo"]["cos"] > 0
     assert all(r["peaks"][p]["die1_mib"] > 0 for p in ("startup", "warmup", "formal"))
     text = LOG.read_text(errors="replace")
     assert "--max-num-seqs 3 --request-batch-max-wait-ms 250" in text
-    assert "gate_pad warmup rows=49584" in text and "shared encoder batch=" not in text
+    assert "gate_pad warmup rows=49584" in text and "shared encoder batch=" in text
     check_solo(r["solo"])
     h = hits()
-    chunks = os.getenv("H3_REDUCE_CHUNKS", "8")
+    chunks = os.getenv("H3_REDUCE_CHUNKS", "12")
     assert r["hits"] == h and not h["gate_norm"] and not h["unpack"], h
     assert bool(h["qkv_pack"]) == (os.getenv("H3_ASCENDC_PACK", "1") == "1"), h
     assert not any(h[k] for k in ("pad_fc2", "pad_qkv", "pad_out")), h
     assert h["fc1_zero_copy"] == h["pad_fc1"] and "zero_copy=False" not in text, h
-    assert all(h[k] for k in ("config", "gate_off", "pad_fc1",
+    if os.getenv("H3_CHECK_TEXT") == "1":
+        assert h["text_exact"], h
+    assert all(h[k] for k in ("chunks4", "gate_overlap4", "shared_encoder", "fused_png",
+                              "config", "gate_off", "pad_fc1",
                               "chunks" + chunks, "gate_overlap" + chunks, "wave_qkv_pack")), h
     peak = r["peaks"]["overall"]
     assert max(peak["die0_mib"], peak["die1_mib"]) < 61.5 * 1024 and peak["rss_gib"] < 56, peak

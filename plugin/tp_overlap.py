@@ -35,7 +35,7 @@ consumer = ContextVar("h3_gate_consumer", default=None)
 
 def gate_enabled():
     return (all(os.getenv(k) == "1" for k in ("H3_GATE_OVERLAP", "H3_GATE_PAD", "H3_CHAIN"))
-            and int(os.getenv("H3_REDUCE_CHUNKS", "8")) >= 2)
+            and int(os.getenv("H3_REDUCE_CHUNKS", "12")) >= 2)
 
 
 def warm_wave3_gate(args, chunks):

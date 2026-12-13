@@ -1,7 +1,12 @@
 """Optional MiniMax H3 RGB path for Omni's uncompressed PNG responses."""
 from contextvars import ContextVar
 import ctypes
-from functools import wraps
+from functools import lru_cache, wraps
+import hashlib
+import mmap
+import subprocess
+import tempfile
+import uuid
 import os
 from pathlib import Path
 import runpy
@@ -72,13 +77,88 @@ def direct_png(rgb):
     return buf
 
 
+@lru_cache(None)
+def _library():
+    src = Path(__file__).with_name('pack_rgb.c')
+    try:
+        cache = Path(os.environ.get("H3_PNG_CACHE") or os.environ.get("TMPDIR") or "/tmp/h3_png_cache")
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = cache / hashlib.sha256(src.read_bytes()).hexdigest() / "pack_rgb.so"
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        if not target.exists():
+            with tempfile.TemporaryDirectory(dir=cache) as d:
+                so = Path(d)/'pack.so'
+                subprocess.run(['gcc','-O3','-shared','-fPIC',str(src),'-lz','-o',str(so)],
+                               capture_output=True, check=True)
+                so.replace(target)
+        fn = ctypes.CDLL(str(target)).pack_rgb
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+        fn.restype = None
+        return fn
+    except (OSError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def fused(rgb):
+    if os.getenv('H3_FUSED_PNG','1') != '1' or not _is_rgb(rgb) or not rgb.flags.c_contiguous:
+        return None
+    fn = _library()
+    if fn is None:
+        return None
+    h,w,_ = rgb.shape
+    raw = h*(3*w+1)
+    size = raw+5*((raw+65534)//65535)+63
+    if size > 0x7fffffff:
+        return None
+    output = bytearray(4*((size+2)//3))
+    fn(rgb.ctypes.data,w,h,ctypes.addressof(ctypes.c_char.from_buffer(output)))
+    return output.decode('ascii')
+
+
+def _restore_rgb(key, shape):
+    path = '/dev/shm/h3_rgb_'+uuid.UUID(hex=key).hex
+    try:
+        with open(path,'rb') as f:
+            data = mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)
+    finally:
+        os.unlink(path)
+    return _RGB(np.ndarray(shape,dtype=np.uint8,buffer=data))
+
+
+def _share(a):
+    key = uuid.uuid4().hex
+    path = '/dev/shm/h3_rgb_'+key
+    fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600)
+    try:
+        os.posix_fallocate(fd,0,a.nbytes)
+        with mmap.mmap(fd,a.nbytes) as data:
+            np.ndarray(a.shape,dtype=np.uint8,buffer=data)[:] = a
+        return _restore_rgb,(key,a.shape)
+    except BaseException:
+        os.unlink(path)
+        raise
+    finally:
+        os.close(fd)
+
+
 class _RGB(Image.Image):
     """Pass Omni's PIL type and size checks without copying the RGB pixels."""
+    pixels = None  # Pillow unpickling bypasses __init__.
+
     def __init__(self, pixels):
         super().__init__()
         self._mode = "RGB"
         self._size = (pixels.shape[1], pixels.shape[0])
         self.pixels = pixels
+
+    def __reduce_ex__(self, protocol):
+        if self.pixels is not None and os.getenv('H3_RGB_SHM','1') == '1':
+            try:
+                return _share(self.pixels)
+            except OSError:
+                # _share unlinks a partial file before Pillow serializes the RGB bytes.
+                pass
+        return super().__reduce_ex__(protocol)
 
     def load(self):
         # Non-direct consumers get the ordinary Pillow image on first use.
@@ -137,6 +217,10 @@ def install(pipeline, server):
             start = perf_counter()
             rgb = pixels if pixels is not None else np.asarray(image)
             if _is_rgb(rgb):
+                encoded = fused(rgb)
+                if encoded is not None:
+                    print(f'[H3] fused_png_base64_ms={(perf_counter()-start)*1000:.3f}', flush=True)
+                    return encoded
                 png = direct_png(rgb)
                 packed = perf_counter()
                 encoded = pybase64.b64encode(png).decode("ascii")
@@ -152,11 +236,28 @@ def install(pipeline, server):
     pipeline.get_minimax_h3_image_post_process_func = post_factory
 
 
+def patch_wait(cls):
+    native = cls.should_end_admission_wait
+    if os.getenv('H3_FULL_WAIT','1') != '1' or getattr(native,'_h3',False):
+        return
+
+    @wraps(native)
+    def end(self, decision, *, now, stable_since):
+        if decision.deadline is None or decision.max_batch != 3:
+            return native(self, decision, now=now, stable_since=stable_since)
+        return self.num_waiting_requests() >= decision.max_batch or now >= decision.deadline
+
+    end._h3 = True
+    cls.should_end_admission_wait = end
+
+
 if __name__ == "__main__":
     # Install before Omni captures the model-specific postprocessor.
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image
     from vllm_omni.entrypoints.openai import api_server
 
+    from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
+    patch_wait(RequestScheduler)
     from direct_png import install as install_png
     install_png(pipeline_minimax_h3_image, api_server)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / "serve.py"), run_name="__main__")

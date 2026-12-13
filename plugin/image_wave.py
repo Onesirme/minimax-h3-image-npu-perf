@@ -5,7 +5,7 @@ import os
 
 import torch
 
-from dual_die import ensure_layout
+from dual_die import TilesSent, ensure_layout, wave_p2p
 
 _layout = ContextVar("h3_wave_layout", default=None)
 
@@ -73,7 +73,15 @@ def text_pair(pipeline, parsed, image):
     states = model(model.embed_tokens(ids), pos).to(torch.bfloat16)
     states = image._broadcast_tensor(states, dtype=torch.bfloat16, device=pipeline.device)
     print(f"[H3] shared encoder batch={tuple(ids.shape)}", flush=True)
-    return [(states[i, :length], tags) for i, (_, tags, length) in enumerate(presentations)]
+    result = [(states[i, :length], tags) for i, (_, tags, length) in enumerate(presentations)]
+    if os.getenv("H3_CHECK_TEXT") == "1" and not getattr(pipeline, "_h3_checked_text", False):
+        for (state,_), item in zip(result,parsed):
+            ref,_ = pipeline._encode_text(item['prompt'],[])
+            diff = (state.float()-ref.float()).abs().max().item()
+            print('text max_abs_diff',diff,flush=True)
+            assert diff == 0, diff
+        pipeline._h3_checked_text = True
+    return result
 
 
 def encode(pipeline, parsed, image, text):
@@ -134,11 +142,17 @@ def decode(pipeline, rows, p, image):
     w, h = p["canvas"]
     latent = image.minimax_h3_unpatchify_video_tokens(
         rows.float(), latent_shape=(1, h//32, w//32, image._LATENT_CHANNELS), patch_size=image._PATCH)
-    x = pipeline.vae.decode_latent(latent, group=pipeline._vae_group, use_cuda_graph=pipeline._vae_cuda_graph)
+    try:
+        x = pipeline.vae.decode_latent(latent, group=pipeline._vae_group, use_cuda_graph=pipeline._vae_cuda_graph)
+    except TilesSent:
+        return None
     x = image.minimax_h3_quantize_image(x)  # Original final RGB -> uint8 PNG conversion.
     if (w, h) != (p["width"], p["height"]):
         x = image.minimax_h3_resize_image_output(x, p["width"], p["height"])
-    return x.permute(0, 2, 3, 1).contiguous().cpu()
+    rgb = x.permute(0, 2, 3, 1).contiguous()
+    if wave_p2p.get():
+        return torch.empty_like(rgb,device='cpu',pin_memory=True).copy_(rgb,non_blocking=True)
+    return rgb.cpu()
 
 
 def register_pair():
@@ -161,7 +175,15 @@ def register_pair():
             return [original(self, s) for s in singles]
         print(f"[H3] paired DiT: requests={len(parsed)} steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
         rows = denoise_pair(self, parsed, image)
-        return [image.DiffusionOutput(output=decode(self, r, p, image)) for r, p in zip(rows, parsed)]
+        token = wave_p2p.set(os.getenv('H3_VAE_P2P','1') == '1')
+        try:
+            outputs = [image.DiffusionOutput(output=decode(self,r,p,image)) for r,p in zip(rows,parsed)]
+            if wave_p2p.get() and self._dit_rank == 0:
+                torch.npu.current_stream().synchronize()
+        finally:
+            wave_p2p.reset(token)
+
+        return outputs
 
     forward._h3_pair = True
     cls.forward = forward

@@ -54,9 +54,10 @@ class Launcher(unittest.TestCase):
             (Path(name) / "text_encoder").mkdir()
             for devices in (1, 2, 4, 8):
                 with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=devices), \
-                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load:
+                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.direct_png._library") as png:
                     launch.main()
                     self.assertEqual(load.called, devices >= 2)
+                    self.assertEqual(png.called, devices >= 2)
                     command = run.call_args.args[1]
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
                     self.assertEqual(command[command.index("--port")+1], "8000")
@@ -66,12 +67,16 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_NZ"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_PIN"], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_PREFETCH"], "1" if devices >= 2 else "0")
-                    self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "8" if devices >= 2 else "1")
+                    self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "12" if devices >= 2 else "1")
                     self.assertEqual(os.environ["H3_CHAIN"], "1" if devices >= 2 else "0")
                     for key in ("H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP"):
                         self.assertEqual(os.environ[key], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE"], "3" if devices >= 2 else "1")
-                    self.assertEqual(os.environ["H3_PAIR_TEXT"], "0")
+                    self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
+                    self.assertEqual(os.environ["H3_CMO_PREFETCH"], "0")
+                    self.assertEqual(os.getenv("HCCL_OP_EXPANSION_MODE"), "HOST" if devices >= 2 else None)
+                    for flag in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P"):
+                        self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE_WAIT_MS"], "250")
                     for flag in ("H3_ADALN_HOST", "H3_DIRECT_PNG", "H3_ASYNC_POSTPROC", "H3_ASCENDC"):
                         self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
@@ -188,7 +193,7 @@ class Launcher(unittest.TestCase):
                 launch.main()
                 self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 250", log.call_args.args[0])
                 self.assertEqual(os.environ["H3_HOST_LAYERS"], "0")
-                self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "8")
+                self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "12")
                 for flag in ("VISION_HOST", "ADALN_HOST", "CHAIN", "GATE_PAD", "GATE_OVERLAP",
                              "DIT_ROPE", "QKV_PIPE", "QKV_PACK_FUSE", "LASER_IO", "VAE_FUSION",
                              "VAE_FULL_BATCH", "DIRECT_PNG", "FAST_JSON", "ASYNC_POSTPROC"):

@@ -74,7 +74,8 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_ASCENDC_GATE", "H3_ASCENDC_PACK", "H3_ASCENDC_UNPACK", "H3_PAD_256",
+        for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
+                    "H3_ASCENDC_GATE", "H3_ASCENDC_PACK", "H3_ASCENDC_UNPACK", "H3_PAD_256",
                     "H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
                     "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP", "H3_ADALN_HOST", "H3_REPLICATE",
@@ -87,7 +88,7 @@ def main():
         wait = int(os.getenv("H3_WAVE_WAIT_MS", os.getenv("H3_WAIT_MS", "250")))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         os.environ["H3_PAD_256"] = os.getenv("H3_PAD_256", "1") if can_chunk else "0"
-        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "8" if can_chunk else "1"))
+        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "12" if can_chunk else "1"))
         if chunks not in (1, 2, 3, 4, 6, 8, 12) or (chunks > 1 and not can_chunk):
             p.error("H3_REDUCE_CHUNKS must be 1,2,3,4,6,8,12, and chunking requires TP2 and H3_NZ=1")
         os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
@@ -96,7 +97,12 @@ def main():
             p.error("H3_WAVE>=2 needs TP2, H3_WAVE must be 1..5 and H3_WAVE_WAIT_MS in [0,500]")
         os.environ["H3_WAVE"] = str(wave)
         os.environ["H3_WAVE_WAIT_MS"] = str(wait)
-        os.environ.setdefault("H3_PAIR_TEXT", "0")
+        os.environ.setdefault("H3_PAIR_TEXT", "1")
+        os.environ["H3_CMO_PREFETCH"] = "0"
+        if n == 2:
+            os.environ.setdefault("HCCL_OP_EXPANSION_MODE", "HOST")
+        for key in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P"):
+            os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
         if wave >= 2:
             parallel += ["--max-num-seqs", str(wave), "--request-batch-max-wait-ms", str(wait)]
     except ValueError as error:
@@ -157,6 +163,11 @@ def main():
           f"FA={os.environ.get('MINDIE_SD_FA_TYPE', 'native')}", flush=True)
     print(shlex.join(cmd), flush=True)
     if not args.dry_run:
+        if os.environ["H3_DIRECT_PNG"] == os.environ["H3_FUSED_PNG"] == "1":
+            from plugin.direct_png import _library
+            if _library() is None:
+                os.environ["H3_FUSED_PNG"] = "0"
+                print("[H3] pack_rgb unavailable, using direct_png", flush=True)
         if os.environ["H3_ASCENDC"] == "1":
             from plugin.ascendc_runtime import load
             load(build=True)

@@ -1,4 +1,5 @@
 """TP2 transport optimizations for the Ascend MiniMax-H3-Image pipeline."""
+from contextvars import ContextVar
 from functools import wraps
 import os
 
@@ -140,11 +141,19 @@ def decode_batch(tiles, fn, batch):
     return outputs
 
 
+wave_p2p = ContextVar('wave_p2p', default=False)
+
+
+class TilesSent(Exception):
+    pass
+
+
 def tp2_tiles(vae, chunk, batch=1):
     """Overlap one TP2 gather with the next chunk of native tile decodes."""
     native = vae._run_tiles
 
     def transfer(tiles, fn, group, rank, batch):
+        p2p = wave_p2p.get()
         total = len(tiles)
         result = [None] * total
         pending = None
@@ -155,6 +164,11 @@ def tp2_tiles(vae, chunk, batch=1):
             # into result so no second copy of the gathered pixels is needed.
             work, send, recv, base, valid = job
             work.wait()
+            if p2p:
+                if rank == 0:
+                    result[base:base+valid:2] = send.unbind(0)
+                    result[base+1:base+valid:2] = recv[:valid//2].unbind(0)
+                return
             stride = send.shape[0]
             for i, tile in enumerate(recv.unbind(0)):
                 dst = 2 * (i % stride) + i // stride
@@ -183,6 +197,17 @@ def tp2_tiles(vae, chunk, batch=1):
                     previous, pending = pending, None
                     finish(previous)
                     del previous
+                if p2p:
+                    peer = vae.dist.get_global_rank(group, 1-rank)
+                    recv = None
+                    if rank == 0:
+                        with torch.inference_mode(False):
+                            recv = torch.empty_like(send)
+                        work = vae.dist.irecv(recv, src=peer, group=group)
+                    else:
+                        work = vae.dist.isend(send, dst=peer, group=group)
+                    pending = (work, send, recv, base, valid)
+                    continue
                 # Some backends complete the write on a thread outside
                 # inference mode. Allocate a normal destination for that write.
                 with torch.inference_mode(False):
@@ -192,6 +217,8 @@ def tp2_tiles(vae, chunk, batch=1):
         finally:
             if pending is not None:
                 finish(pending)
+        if p2p and rank == 1:
+            raise TilesSent
         return result
 
     @wraps(native)
