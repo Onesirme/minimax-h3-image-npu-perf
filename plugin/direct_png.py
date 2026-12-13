@@ -11,7 +11,11 @@ import zlib
 
 import numpy as np
 from PIL import Image
-import pybase64
+
+try:
+    import pybase64
+except ImportError:
+    import base64 as pybase64
 
 
 def _checksum(name, initial, fallback):
@@ -135,7 +139,7 @@ def install(pipeline, server):
             if _is_rgb(rgb):
                 png = direct_png(rgb)
                 packed = perf_counter()
-                encoded = pybase64.b64encode_as_string(png)
+                encoded = pybase64.b64encode(png).decode("ascii")
                 print(f"[H3] direct_png size={image.size} array={int(pixels is not None)} "
                       f"png_ms={(packed-start)*1000:.3f} base64_ms={(perf_counter()-packed)*1000:.3f}", flush=True)
                 return encoded

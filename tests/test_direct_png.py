@@ -3,6 +3,7 @@ import base64
 import io
 import os
 from pathlib import Path
+import runpy
 import struct
 import sys
 from types import SimpleNamespace
@@ -21,6 +22,18 @@ import launch
 
 
 class DirectPNG(unittest.TestCase):
+    @patch.dict(os.environ, H3_DIRECT_PNG="1")
+    def test_stdlib_base64_fallback(self):
+        with patch.dict(sys.modules, pybase64=None):
+            module = runpy.run_path(str(ROOT / "plugin/direct_png.py"))
+        self.assertIs(module["pybase64"], base64)
+        pipeline, server = self.endpoints()
+        module["install"](pipeline, server)
+        frame = torch.arange(18, dtype=torch.uint8).reshape(1, 2, 3, 3)
+        image = pipeline.get_minimax_h3_image_post_process_func(None)(frame)[0]
+        encoded = server._build_image_generation_response(image, format="png", output_compression=100)
+        self.assertEqual(encoded, base64.b64encode(direct_png.direct_png(frame[0].numpy())).decode("ascii"))
+
     def test_round_trip(self):
         rng = np.random.default_rng(42)
         for h, w in ((1, 1), (3, 17), (255, 85), (4096, 4096)):

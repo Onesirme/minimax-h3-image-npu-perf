@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +18,7 @@ from torch import nn
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugin"))
 import h3_a3
-from dual_die import decode_batch, pack_host, staged_views, tp2_tiles
+from dual_die import decode_batch, ensure_layout, pack_host, staged_views, tp2_tiles
 
 SOURCE = Path(os.getenv("OMNI_SOURCE", ROOT.parent / "vllm-omni"))
 VAE = SOURCE / "vllm_omni/diffusion/models/minimax_h3/image_vae.py"
@@ -92,6 +93,24 @@ def exercise(rank, url):
 
 
 class DualDie(unittest.TestCase):
+    def test_adaln_released_before_nz(self):
+        calls = []
+        weight = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, ndim=2, data=None)
+        layer = SimpleNamespace(weight=weight)
+        block = SimpleNamespace(attn=SimpleNamespace(qkv_proj=layer, out_proj=layer),
+                                mlp=SimpleNamespace(fc1=layer, fc2=layer))
+        pipeline = SimpleNamespace(transformer=SimpleNamespace(blocks=[block]))
+        placement = SimpleNamespace(install_table=lambda model: calls.append("install"))
+        npu = SimpleNamespace(empty_cache=lambda: calls.append("empty"))
+        ops = SimpleNamespace(get_npu_format=lambda w: 0,
+                              npu_format_cast=lambda data, fmt: calls.append(fmt))
+        with patch.dict(os.environ, {"H3_ADALN_HOST": "1"}, clear=True), \
+                patch.dict(sys.modules, torch_npu=ops, dit_placement=placement), \
+                patch.object(torch, "npu", npu, create=True):
+            ensure_layout(pipeline)
+            ensure_layout(pipeline)
+        self.assertEqual(calls, ["install", "empty", 29, 29, 29, 29])
+
     def test_decoder_batches(self):
         seen = []
 
