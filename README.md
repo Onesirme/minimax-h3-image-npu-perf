@@ -147,6 +147,12 @@ env -u MINDIE_SD_FA_TYPE H3_WAVE=1 H3_PREFETCH=0 H3_HOST_LAYERS=20 H3_LASER=0 H3
 
 默认最多使用两个可见逻辑设备。`H3_DEVICES` 或 `--devices` 可指定 1、2、4、8，但不能超过可见数量。`H3_HOST_LAYERS` 仅在 TP2 时允许设置为 0 至 50，调大可降低 NPU 权重占用，同时增加主机内存与传输量。0 关闭分层。`H3_ROWS=0` 恢复官方拼图，可在同一设备布局下单独对照。`PYTORCH_NPU_ALLOC_CONF` 默认 `expandable_segments:True`，保留外部设定。插件仅作用于本次服务进程及子进程。
 
+### TP2 VAE 分批线性计算
+
+TP2 默认设置 `H3_VAE_SPLIT_LINEAR=1`。在 `H3_TILE_CHUNK=32`、`H3_TILE_BATCH=8` 时，VAE 每批最多解码 32 块，`_ViT2dDecoder` 内的线性层仍按原生的 8 块一组计算，尾组按实际块数处理。设为 `0` 可关闭。默认配置下，输入或解码器不满足条件时回退到原生 8 块路径。其他分块配置沿用原有逻辑。
+
+启用 `H3_ADALN_HOST=1` 后，对两张公开 4K 样图进行 C=1 ABAB 测试，开关两组的 RGB 逐位一致（0 像素差异）。客户端平均耗时从 14.091 秒/图降至 13.820 秒/图（−270.5 ms/图），请求 HBM 峰值增加 2 MiB。
+
 ## 验证记录
 
 ### v0.3 开发机自测（并发 1，历史对照）

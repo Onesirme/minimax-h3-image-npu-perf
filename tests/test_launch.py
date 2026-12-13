@@ -51,9 +51,19 @@ class Launcher(unittest.TestCase):
                                      "ascend_laser_attention" if devices >= 2 else None)
                     self.assertEqual(os.environ["H3_TILE_CHUNK"], "32" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_TILE_BATCH"], "8" if devices >= 2 else "1")
+                    self.assertEqual(os.environ["H3_VAE_SPLIT_LINEAR"], "1" if devices >= 2 else "0")
                     self.assertEqual(command[command.index("--num-gpus")+1], str(min(devices, 2)))
                     self.assertTrue(Path(os.environ["PYTHONPATH"], "h3_a3.py").exists())
                     self.assertFalse(any("quantization" in opt for opt in command))
+
+    def test_vae_split_linear_override(self):
+        for devices, flag, expected in ((2, "0", "0"), (2, "1", "1"), (4, "1", "0")):
+            with self.subTest(devices=devices, flag=flag), patch.dict(
+                os.environ, {"H3_VAE_SPLIT_LINEAR": flag}, clear=True
+            ), patch.object(sys, "argv", ["launch.py", "--dry-run", "--devices", str(devices)]), \
+                    patch("builtins.print"):
+                launch.main()
+                self.assertEqual(os.environ["H3_VAE_SPLIT_LINEAR"], expected)
 
     def test_dual_die_controls(self):
         for env, expected in [({"H3_PACK": "0", "H3_TILE_CHUNK": "0"}, "0"),
@@ -66,7 +76,8 @@ class Launcher(unittest.TestCase):
                 self.assertIn("--num-gpus " + env.get("H3_DEVICES", "2"), log.call_args.args[0])
         for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"},
                     {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}, {"H3_NZ": "bad"},
-                    {"H3_LASER": "2"}, {"H3_PIN": "3"}, {"H3_PREFETCH": "3"}):
+                    {"H3_LASER": "2"}, {"H3_PIN": "3"}, {"H3_PREFETCH": "3"},
+                    {"H3_VAE_SPLIT_LINEAR": "2"}, {"H3_VAE_SPLIT_LINEAR": ""}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exc:
                 launch.main()
