@@ -35,7 +35,7 @@ __global__ __aicore__ void r24_qkv(
         GlobalTensor<B> a,b;
         a.SetGlobalBuffer((__gm__ B*)x);
         b.SetGlobalBuffer((__gm__ B*)w);
-        Row la(m,K), lc(M0,N0);
+        Row lc(M0,N0);
         auto lb=LayoutB::template MakeLayout<B>(K,N);
         uint32_t core=GetBlockIdx();
         for(uint32_t i=core,t=0; i<count; i+=stride,++t) {
@@ -44,7 +44,18 @@ __global__ __aicore__ void r24_qkv(
             auto off=lb.GetOffset(MatrixCoord{0,coord.n()*N0});
             // Each core owns two slots. Both AIVs release a slot after DMA.
             if(t>=2) CrossCoreWaitFlag(1);
-            mm(a[coord.m()*M0*K],la,b[off],lb,scratch[(2*core+t%2)*TileElems],lc,shape);
+            // Schedule padded output tiles, but read compact input sequences.
+            uint32_t row=coord.m()*M0;
+            uint32_t base=row<end0 ? 0 : (row<end1 ? end0 : end1);
+            uint32_t inBase=row<end0 ? 0 : (row<end1 ? n0 : n0+n1);
+            uint32_t n=row<end0 ? n0 : (row<end1 ? n1 : n2);
+            uint32_t local=row-base;
+            uint32_t live_in=local>=n ? 0 : (n-local<M0 ? n-local : M0);
+            if(live_in) {
+                Row la(live_in,K);
+                mm(a[(inBase+local)*K],la,b[off],lb,scratch[(2*core+t%2)*TileElems],
+                   lc,GemmCoord{live_in,shape.n(),K});
+            }
             CrossCoreSetFlag<2,PIPE_FIX>(0);
         }
     } else {
@@ -71,6 +82,7 @@ __global__ __aicore__ void r24_qkv(
             uint32_t head=(coord.n()%14)*2+sub;
             // Requests have independent padded extents and independent RoPE slices.
             uint32_t base=row<end0 ? 0 : (row<end1 ? end0 : end1);
+            uint32_t inBase=row<end0 ? 0 : (row<end1 ? n0 : n0+n1);
             uint32_t end=row<end0 ? end0 : (row<end1 ? end1 : m);
             uint32_t n=row<end0 ? n0 : (row<end1 ? n1 : n2);
             uint32_t used=row<end0 ? u0 : (row<end1 ? u1 : u2);
@@ -78,10 +90,10 @@ __global__ __aicore__ void r24_qkv(
             int live=row>=limit ? 0 : (limit-row<M0 ? limit-row : M0);
             auto src=scratch[(2*core+t%2)*TileElems+sub*D];
             CrossCoreWaitFlag(0);
-            DataCopy(input,src,DataCopyParams{M0,D/16,D/16,0});
+            if(live) DataCopy(input,src,DataCopyParams{static_cast<uint16_t>(live),D/16,D/16,0});
             if(i+2*stride<count) CrossCoreSetFlag<2,PIPE_MTE2>(1);
-            if(part!=2) {
-                DataCopy(rope,T[row*96],M0*96);
+            if(part!=2 && live) {
+                DataCopy(rope,T[(inBase+row-base)*96],live*96);
                 if(part==0) DataCopy(weight,QW,D);
                 else DataCopy(weight,KW,D);
             }
@@ -103,7 +115,7 @@ __global__ __aicore__ void r24_qkv(
                 PipeBarrier<PIPE_ALL>();
                 DataCopy(V[offset],output,L);
             } else {
-                Cast(wt,weight,RoundMode::CAST_NONE,D);
+                if(live) Cast(wt,weight,RoundMode::CAST_NONE,D);
                 for(int j=0;j<live;j+=Tile) {
                     int rows=live-j<Tile ? live-j : Tile, size=rows*D;
                     auto dst=output[j*D];

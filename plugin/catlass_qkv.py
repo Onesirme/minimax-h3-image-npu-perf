@@ -10,6 +10,7 @@ import sysconfig
 import tempfile
 
 _lib = None
+_seen = set()
 FLAG = 'H3_CATLASS_QKV_PACK'
 
 
@@ -90,7 +91,7 @@ def install(attn):
     w.data = pack(raw)
 
     def project(x, table, requests, v_fp16=True):
-        """Input rows are concatenated padded requests (total, used, pad).
+        """Input rows are concatenated unpadded requests (total, used, pad).
         Q/K use Laser scaling. V is scaled FP16 for Laser or unscaled BF16.
         Returns one tuple of contiguous [1,28,pad,128] views per request.
         """
@@ -106,11 +107,15 @@ def install(attn):
             totals.append(total)
             valid.append(used)
         qw, kw = attn.q_norm.weight, attn.k_norm.weight
-        if (m > 98304 or x.shape != (m, 5376) or table.shape != (m, 96)
+        rows = sum(totals)
+        if (m > 98304 or x.shape != (rows, 5376) or table.shape != (rows, 96)
                 or qw.shape != (128,) or kw.shape != (128,)
                 or any(t.device != w.device or t.dtype != w.dtype or not t.is_contiguous()
                        for t in (x, table, qw, kw))):
             raise ValueError('invalid CATLASS QKV inputs')
+        if 'active' not in _seen:
+            print(f'[H3] CATLASS QKV+Pack active rows={rows} padded={m} cores={cores}', flush=True)
+            _seen.add('active')
         missing = 3-len(ends)
         meta = tuple(ends + [m]*missing + totals + [0]*missing + valid + [0]*missing)
         q = x.new_empty((m*28, 128))
@@ -122,6 +127,15 @@ def install(attn):
         return tuple(tuple(t[(end-pad)*28:end*28].view(1, 28, pad, 128)
                            for t in (q, k, v)) for end, (_, _, pad) in zip(ends, requests))
 
+    def fallback(x):
+        # qkv_proj returns (projection, bias) even on the warmup path.
+        if 'fallback' not in _seen:
+            print(f'[H3] CATLASS QKV+Pack fallback shape={tuple(x.shape)}', flush=True)
+            _seen.add('fallback')
+        y = torch.mm(x.reshape(-1, 5376), unpack(w).t())
+        return y.view(*x.shape[:-1], 10752), None
+
+    layer.forward = fallback
     attn._h3_qkv_pack = project
     return True
 

@@ -54,10 +54,16 @@ class Launcher(unittest.TestCase):
             (Path(name) / "text_encoder").mkdir()
             for devices in (1, 2, 4, 8):
                 with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=devices), \
-                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.catlass_fc1.load") as load_fc1, patch("plugin.direct_png._library") as png:
+                        patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.catlass_fc1.load") as load_fc1, \
+                        patch("plugin.catlass_qkv.load") as load_qkv, patch("plugin.direct_png._library") as png:
                     launch.main()
                     self.assertEqual(load.called, devices >= 2)
                     self.assertEqual(load_fc1.called, devices >= 2)
+                    self.assertEqual(os.environ["H3_CATLASS_QKV_PACK"], "1" if devices >= 2 else "0")
+                    if devices >= 2:
+                        load_qkv.assert_called_once_with(build=True)
+                    else:
+                        load_qkv.assert_not_called()
                     png.assert_not_called()
                     command = run.call_args.args[1]
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])
@@ -140,7 +146,7 @@ class Launcher(unittest.TestCase):
                 self.assertIn("--num-gpus " + env.get("H3_DEVICES", "2"), log.call_args.args[0])
         for env in ({"H3_PACK": "yes"}, {"H3_TILE_CHUNK": "257"}, {"H3_TILE_CHUNK": "-2"},
                     {"H3_TILE_BATCH": "0"}, {"H3_TILE_BATCH": "33"}, {"H3_NZ": "bad"},
-                    {"H3_LASER": "2"}, {"H3_PIN": "3"}, {"H3_PREFETCH": "3"},
+                    {"H3_CATLASS_QKV_PACK": "2"}, {"H3_LASER": "2"}, {"H3_PIN": "3"}, {"H3_PREFETCH": "3"},
                     {"H3_VAE_SPLIT_LINEAR": "2"}, {"H3_VAE_SPLIT_LINEAR": ""}):
             with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exc:
@@ -182,6 +188,13 @@ class Launcher(unittest.TestCase):
                 launch.main()
                 names = ("PAD_256", "ASCENDC_GATE", "ASCENDC_PACK", "ASCENDC_UNPACK")
                 self.assertEqual("".join(os.environ["H3_" + k] for k in names), expected)
+
+    def test_catlass_qkv_dependencies(self):
+        for key in ("H3_CATLASS_QKV_PACK", "H3_ASCENDC_PACK", "H3_LASER", "H3_ASCENDC"):
+            with patch.dict(os.environ, {key: "0"}, clear=True), patch("builtins.print"), (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                self.assertEqual(os.environ["H3_CATLASS_QKV_PACK"], "0")
 
     def test_chunk_choices(self):
         for count in (1, 2, 3, 4, 6, 8, 12):

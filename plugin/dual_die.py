@@ -79,8 +79,14 @@ def ensure_layout(self):
             self._h3_table = install_table(self.transformer)
             torch.npu.empty_cache()
         count = 0
-        fused_fc1 = 0
+        fused_fc1 = fused_qkv = 0
+        use_qkv = (laser_io and dit_rope and os.getenv("H3_CATLASS_QKV_PACK") == "1"
+                   and os.getenv("H3_QKV_PACK_FUSE") == "1" and os.getenv("H3_SP_HALF") != "1")
+        if use_qkv:
+            import catlass_qkv
         for block in self.transformer.blocks:
+            packed_qkv = use_qkv and catlass_qkv.install(block.attn)
+            fused_qkv += int(packed_qkv)
             fused = False
             if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
                 from catlass_fc1 import install
@@ -90,7 +96,7 @@ def ensure_layout(self):
                 from pad256 import wrap_fc1
                 wrap_fc1(block.mlp.fc1)
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
-                if fused and layer is block.mlp.fc1:
+                if (fused and layer is block.mlp.fc1) or (packed_qkv and layer is block.attn.qkv_proj):
                     continue
                 w = layer.weight
                 if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
@@ -110,7 +116,8 @@ def ensure_layout(self):
             self._h3_table.prefill(self.transformer.time_embedder, minimax_h3_image_run_sigmas(self.pdd_sigmas),
                                    self.device)
         self._h3_nz_ready = True
-        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights (CATLASS FC1+SwiGLU={fused_fc1})", flush=True)
+        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights "
+              f"(CATLASS FC1+SwiGLU={fused_fc1}, CATLASS QKV+Pack={fused_qkv})", flush=True)
 
 
 def prepare_dit_layout(pipeline):

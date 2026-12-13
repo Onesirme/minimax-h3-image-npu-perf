@@ -1,4 +1,4 @@
-"""R24b dense BF16 QKV pack. Execute under the exclusive coord bench lock."""
+"""R24c compact BF16 QKV pack. Execute under the exclusive coord bench lock."""
 import gc
 import json
 import math
@@ -15,9 +15,9 @@ import catlass_qkv as r24
 N = torch.npu
 BF = torch.bfloat16
 EPS = 1e-6
-SHORT = (16504, 16504, 16640)
-LONG = (16720, 16720, 16896)
-CASES = ((SHORT,), (SHORT, SHORT), (SHORT, LONG), (SHORT, SHORT, SHORT))
+SHORT = (16528, 16504, 16640)
+LONG = (16784, 16670, 16896)
+CASES = ((SHORT,), ((16504, 16504, 16640),), (SHORT, LONG), (SHORT, SHORT, SHORT))
 
 
 def emit(**kw):
@@ -33,7 +33,7 @@ def production(x, weight, qw, kw, table, requests, raw_v=False):
     heads, values = [], []
     offset = 0
     for n, used, pad in requests:
-        sl = slice(offset, offset+pad)
+        sl = slice(offset, offset+n)
         q = x.new_empty((1, 28, pad, 128))
         k = torch.empty_like(q)
         v = torch.empty_like(q, dtype=torch.float16)
@@ -42,10 +42,10 @@ def production(x, weight, qw, kw, table, requests, raw_v=False):
         heads.append((q, k, v))
         if raw_v:
             # M10d V is taken directly from the BF16 projection before Laser scaling.
-            original = packed[sl, 7168:].view(pad, 28, 128).transpose(0, 1).contiguous()
-            original[:, used:].zero_()
+            original = x.new_zeros((28, pad, 128))
+            original[:, :used].copy_(packed[sl, 7168:].view(n, 28, 128)[:used].transpose(0, 1))
             values.append(original.unsqueeze(0))
-        offset += pad
+        offset += n
     return (heads, values) if raw_v else heads
 
 
@@ -108,7 +108,7 @@ def race(fn, expected):
 @torch.inference_mode()
 def run(requests):
     b = len(requests)
-    m = sum(pad for _, _, pad in requests)
+    m = sum(n for n, _, _ in requests)
     x, table = rand(m, 5376), rand(m, 96)
     qw, kw = rand(128), rand(128)
     w = torch.nn.Parameter(torch_npu.npu_format_cast(rand(10752, 5376)*5376**-0.5, 29),
@@ -138,7 +138,7 @@ def run(requests):
              baseline_tflops=work/before, fused_tflops=work/after,
              saving_ms300=(before-after)*300/b, saved_mib=(baseline['peak']-result['peak'])/2**20,
              pressure=result, **metrics)
-        assert all(s['max_ulp'] <= 1 and s['cos'] >= 0.999999 for s in metrics.values()), metrics
+        assert all(s['max_abs_diff'] == s['max_ulp'] == 0 and s['cos'] == 1.0 for s in metrics.values()), metrics
         assert result['resident_delta_bytes'] == 0, result
         passed = race(project, outputs)
         emit(B=b, M=m, v_fp16=mode, async_pass=passed, async_count=20)

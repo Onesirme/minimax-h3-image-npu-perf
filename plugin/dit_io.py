@@ -20,6 +20,38 @@ class _PackScope:
 _pack_scope = ContextVar("h3_qkv_pack", default=None)
 
 
+def fuse_qkv_pack(attn, x, table, spans, scope):
+    """Project compact rows once and consume each document's BNSD heads separately."""
+    if (not hasattr(attn, "_h3_qkv_pack") or os.getenv("H3_CATLASS_QKV_PACK") != "1"
+            or getattr(attn, "to_gate_compress", None) is not None
+            or x.device.type != "npu" or x.dtype != torch.bfloat16
+            or x.ndim != 2 or x.shape[1] != 5376 or not x.is_contiguous()
+            or table is None or table.shape != (len(x), 96) or not table.is_contiguous()
+            or table.dtype != x.dtype or table.device != x.device or not 1 <= len(spans) <= 3):
+        return None
+    requests = []
+    offset = 0
+    for start, end, used, _ in spans:
+        total = end - start
+        pad = (total + 255) // 256 * 256
+        if start != offset or not 0 < used <= total or (used + 255) // 256 * 256 != pad:
+            return None
+        requests.append((total, used, pad))
+        offset = end
+    if offset != len(x):
+        return None
+    from laser_io import laser_prepacked
+
+    children = scope.children or (scope,)
+    heads = attn._h3_qkv_pack(x, table, requests, v_fp16=True)
+    parts = []
+    for child, group, (total, used, _) in zip(children, heads, requests, strict=True):
+        child.packed = (*group, total, used)
+        parts.append(laser_prepacked(*child.packed, child.impl.softmax_scale).squeeze(0))
+        child.packed = None
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+
 def wrap_pack_forward(attn, impl, layer_index):
     original = attn.forward
     scale = original.__globals__.get("MINIMAX_H3_LASER_INPUT_SCALE")
@@ -62,6 +94,9 @@ def wrap_pack_forward(attn, impl, layer_index):
                 children.append(_PackScope(impl, valid))
             if len(children) == len(spans) == requests:
                 scope = children[0] if requests == 1 else _PackScope(impl, used, children=tuple(children))
+                out = fuse_qkv_pack(attn, x, kw.get("rope_table"), spans, scope)
+                if out is not None:
+                    return attn.out_proj(out.reshape(len(x), 3584))[0]
         token = _pack_scope.set(scope)
         try:
             return original(x, **kw)
