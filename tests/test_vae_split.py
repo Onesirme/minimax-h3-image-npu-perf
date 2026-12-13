@@ -109,8 +109,9 @@ class SplitVAE(unittest.TestCase):
                 finally:
                     request.restore()
                 self.assertTrue(torch.equal(expected.view(torch.int32), actual.view(torch.int32)))
-                self.assertEqual(set(request.calls.values()), {1})
-                self.assertEqual(request.chunks, 392)
+                self.assertEqual(set(request.calls.values()), {1 if count == 32 else 0})
+                self.assertEqual(request.chunks, 392 if count == 32 else 0)
+                self.assertFalse(request.fallback)
                 for name, calls in observed.items():
                     self.assertEqual([n for n, _ in calls], [8, 8, 8, count - 24], name)
                     if name.endswith("ff.w2"):
@@ -137,7 +138,7 @@ class SplitVAE(unittest.TestCase):
         self.assertEqual(self.owner.decoder.forward, original)
         self.assertTrue(all("forward" not in module.__dict__ for module in self.layers.values()))
         with torch.inference_mode():
-            expected = torch.cat([self.owner._decode_tile(part) for part in self.z[:29].split(8)])
+            expected = torch.cat([self.owner._decode_tile(part) for part in self.z.split(8)])
             # Only the large outer call sees an unverified 255-token layout.
             # The retry must bypass splitting and use the native eight-tile path.
             def novel_layout(x):
@@ -150,9 +151,9 @@ class SplitVAE(unittest.TestCase):
             request.install()
             try:
                 self.owner.seen.clear()
-                actual = request.decode(self.z[:29])
+                actual = request.decode(self.z)
                 self.assertTrue(request.fallback)
-                self.assertEqual(self.owner.seen, [29, 8, 8, 8, 5])
+                self.assertEqual(self.owner.seen, [32, 8, 8, 8, 8])
                 self.assertEqual(sum(request.calls.values()), 0)
                 self.assertTrue(torch.equal(expected.view(torch.int32), actual.view(torch.int32)))
                 self.assertFalse(request.active)
@@ -223,8 +224,8 @@ class SplitVAE(unittest.TestCase):
                     torch.inference_mode(), redirect_stdout(stream):
                 actual = run(inputs, self.owner._decode_tile, None)
             self.assertTrue(torch.equal(torch.stack(expected).view(torch.int32), torch.stack(actual).view(torch.int32)))
-            self.assertEqual(self.owner.seen, [32] * 6 + [29 if rank == 0 else 28])
-            self.assertIn("linears=98 calls=686 chunks=2744 hit=1 fallback=0", stream.getvalue())
+            self.assertEqual(self.owner.seen, [32] * 6 + [8, 8, 8, 5 if rank == 0 else 4])
+            self.assertIn("linears=98 calls=588 chunks=2352 hit=1 fallback=0", stream.getvalue())
             self.assertEqual(len(waits), 14)
             self.assertTrue(all("forward" not in module.__dict__ for module in self.layers.values()))
         with patch.dict(os.environ, {"H3_VAE_SPLIT_LINEAR": "0"}), patch.object(vae_split, "_eligible") as eligible:
@@ -236,6 +237,34 @@ class SplitVAE(unittest.TestCase):
             with vae_split.split_linear_decode(None, [], self.owner._decode_tile, 32, 8):
                 with vae_split.split_linear_decode(None, [], self.owner._decode_tile, 32, 8) as (_, batch):
                     self.assertEqual(batch, 8)
+
+    def test_fusion_owns_projection_splits(self):
+        decoder = self.owner.decoder
+        decoder._h3_vae_fusion = decoder._h3_fusion_ready = True
+        observed = {layer: [] for name, layer in self.layers.items()
+                    if name.endswith(("x_embedder", "ff.w1", "proj_out"))}
+        native = nn.Linear.forward
+
+        def observe(layer, x):
+            if layer in observed:
+                observed[layer].append(x.size(0))
+            return native(layer, x)
+
+        stream = io.StringIO()
+        with patch.dict(os.environ, H3_VAE_SPLIT_LINEAR="1", H3_VAE_FUSION="1"), (
+                patch.object(vae_split, "_eligible", return_value=(self.owner, self.layers))
+        ), patch.object(nn.Linear, "forward", observe), torch.inference_mode(), redirect_stdout(stream):
+            with vae_split.split_linear_decode(None, [], self.owner._decode_tile, 32, 8) as (decode, batch):
+                self.assertEqual(batch, 32)
+                self.assertNotIn("forward", decoder.__dict__)
+                for size in (32, 29, 28):
+                    decode(self.z[:size])
+        self.assertEqual(len(observed), 26)
+        for sizes in observed.values():
+            self.assertEqual(sizes, [32, 8, 8, 8, 5, 8, 8, 8, 4])
+        self.assertTrue(all("forward" not in layer.__dict__ for layer in self.layers.values()))
+        self.assertEqual(self.owner.seen, [32, 8, 8, 8, 5, 8, 8, 8, 4])
+        self.assertIn("fusion=1 hit=1 fallback=0", stream.getvalue())
 
     def test_grid_metadata_and_basic_fallbacks(self):
         class NPUView(torch.Tensor):
@@ -291,6 +320,19 @@ class SplitVAE(unittest.TestCase):
             self.assertIsNone(vae_split._eligible(source, tiles, _decode_tile, 32, 8))
             with patch.object(torch, "get_autocast_dtype", return_value=torch.float16):
                 self.assertIsNone(vae_split._eligible(source, tiles, owner._decode_tile, 32, 8))
+        with patch.dict(os.environ, H3_VAE_FUSION="1"):
+            decoder = owner.decoder
+            decoder._h3_vae_fusion = True
+            decoder._h3_fusion_prepare = lambda *_: None
+            hook = decoder.register_forward_pre_hook(decoder._h3_fusion_prepare)
+            self.assertEqual(len(vae_split._native_linears(source, owner, torch.device("meta"))), 98)
+            hook.remove()
+            block = decoder.transformer_blocks[0]
+            block._h3_fused_forward = block.forward = lambda x, rope: x
+            self.assertEqual(len(vae_split._native_linears(source, owner, torch.device("meta"))), 98)
+            block.forward = lambda x, rope: x
+            self.assertIsNone(vae_split._native_linears(source, owner, torch.device("meta")))
+            del block.forward
         handle = owner.decoder.x_embedder.register_forward_pre_hook(lambda *_: None)
         self.assertIsNone(vae_split._native_linears(source, owner, torch.device("meta")))
         handle.remove()

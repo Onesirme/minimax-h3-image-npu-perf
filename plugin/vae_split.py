@@ -47,10 +47,18 @@ def _native_linears(source, owner, device):
     if (tuple(conv.weight.shape) != (24, 24, 1, 1) or conv.stride != (1, 1)
             or conv.padding != (0, 0) or conv.dilation != (1, 1) or conv.groups != 1):
         return None
-    if any(module.training or "forward" in module.__dict__ or module._forward_hooks
-           or module._forward_pre_hooks
-           for root in (conv, decoder) for module in root.modules()):
-        return None
+    fused = os.getenv("H3_VAE_FUSION") == "1" and getattr(decoder, "_h3_vae_fusion", False)
+    for root in (conv, decoder):
+        for module in root.modules():
+            if module.training or module._forward_hooks:
+                return None
+            if "forward" in module.__dict__ and not (
+                    fused and module.forward is getattr(module, "_h3_fused_forward", None)):
+                return None
+            if module._forward_pre_hooks and not (
+                    fused and module is decoder and list(module._forward_pre_hooks.values())
+                    == [decoder._h3_fusion_prepare]):
+                return None
     if any(type(block) is not getattr(source, "_TransformerBlock", None)
            or type(block.attn) is not getattr(source, "_Attention", None)
            or type(block.ff) is not getattr(source, "_FeedForward", None)
@@ -134,6 +142,21 @@ class _Request:
                 return torch.cat([original(part) for part in parts], dim=0)
             self.replace(module, wrap)
 
+    def install_fused_tails(self, linears):
+        from vae_fusion import EXACT_FULL32_SUFFIXES, _split8
+
+        for name, module in linears.items():
+            if not name.endswith(EXACT_FULL32_SUFFIXES):
+                continue
+
+            def wrap(x, original=module.forward):
+                # Fused FF w1 already passes individual slices on the tail.
+                if (threading.get_ident() != self.thread or not self.active
+                        or self.batch == 32 or x.size(0) != self.batch):
+                    return original(x)
+                return _split8(original, x)
+            self.replace(module, wrap)
+
     def restore(self):
         for module, existed, previous in reversed(self.saved):
             if existed:
@@ -147,7 +170,9 @@ class _Request:
     def decode(self, z):
         if self.active or threading.get_ident() != self.thread:
             return self.fn(z)
-        if self.fallback or tuple(z.shape) not in ((32, 24, 1, 16, 16), (29, 24, 1, 16, 16), (28, 24, 1, 16, 16)):
+        if len(z) != 32:
+            return self.native8(z)
+        if self.fallback or tuple(z.shape) != (32, 24, 1, 16, 16):
             self.fallback = True
             return self.native8(z)
         self.batches.append(z.shape[0])
@@ -175,10 +200,15 @@ def split_linear_decode(source, tiles, fn, chunk, batch):
     if not lock.acquire(blocking=False):
         yield fn, batch
         return
-    request = _Request(owner, fn, linears)
+    # Keep the outer 32-tile transport without wrapping decoder.forward a second time.
+    fused = os.getenv("H3_VAE_FUSION") == "1" and getattr(owner.decoder, "_h3_vae_fusion", False)
+    request = _Request(owner, fn, {} if fused else linears)
     success = False
     try:
-        request.install()
+        if fused:
+            request.install_fused_tails(linears)
+        else:
+            request.install()
         yield request.decode, 32
         success = True
     finally:
@@ -186,6 +216,10 @@ def split_linear_decode(source, tiles, fn, chunk, batch):
         lock.release()
         hit = success and not request.fallback and bool(request.batches) and all(
             count == len(request.batches) for count in request.calls.values())
+        if fused:
+            hit = hit and getattr(owner.decoder, "_h3_fusion_ready", False)
+            stats = "fusion=1"
+        else:
+            stats = f"linears={len(linears)} calls={sum(request.calls.values())} chunks={request.chunks}"
         print(f"[H3] VAE split linear: tiles=441 outer={','.join(map(str, request.batches))} "
-              f"linears={len(linears)} calls={sum(request.calls.values())} chunks={request.chunks} "
-              f"hit={int(hit)} fallback={int(request.fallback)}", flush=True)
+              f"{stats} hit={int(hit)} fallback={int(request.fallback)}", flush=True)

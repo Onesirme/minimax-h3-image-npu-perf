@@ -1,9 +1,60 @@
 """Narrow, per-layer overrides for unquantized TP2 image inference."""
 
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 import os
 
 import torch
+
+
+@dataclass
+class _PackScope:
+    impl: object
+    used: int
+    packed: tuple | None = None
+    restore: object = None
+
+
+_pack_scope = ContextVar("h3_qkv_pack", default=None)
+
+
+def wrap_pack_forward(attn, impl, layer_index):
+    original = attn.forward
+    scale = original.__globals__.get("MINIMAX_H3_LASER_INPUT_SCALE")
+
+    @wraps(original)
+    def forward(x, **kw):
+        used = kw.get("max_seqlen")
+        cu = kw.get("cu_seqlens")
+        scope = None
+        if (
+            not torch.is_grad_enabled()
+            and all(os.getenv(key) == "1" for key in (
+                "H3_QKV_PACK_FUSE", "H3_LASER_IO", "H3_DIT_ROPE", "H3_QKV_PIPE"))
+            and os.getenv("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+            and getattr(attn, "vdn", None) is None and kw.get("vdn_window") is None
+            and kw.get("reference_kv_state") is None and not kw.get("reference_kv_compact")
+            and kw.get("reference_kv_layer_index", layer_index) == layer_index
+            and kw.get("attn_metadata") is None and scale == 256
+            and kw.get("num_requests", 1) == 1 and kw.get("sp_seq_lens") is None
+            and not attn.attention.use_ring
+            and attn.attention.effective_attention()[0] is impl
+            and x.ndim == 2 and 16384 <= len(x) <= 32768
+            and kw.get("packed_total") in (None, len(x))
+            and isinstance(used, int) and 0 < used <= len(x) and cu is not None
+        ):
+            extra = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=used, max_seqlen_k=used)
+            probe = x.unsqueeze(0)
+            if impl._resolve_packed_seq_npu(probe, probe, extra) is not None:
+                scope = _PackScope(impl, used)
+        token = _pack_scope.set(scope)
+        try:
+            return original(x, **kw)
+        finally:
+            _pack_scope.reset(token)
+
+    attn.forward = forward
 
 
 def supports_laser(q, k, v, extra):
@@ -31,13 +82,26 @@ def wrap_laser(impl, kernel, notify):
 
     @wraps(original)
     def prefix(query, key, value, extra):
+        scope = _pack_scope.get()
+        packed = None
+        if scope is not None and scope.impl is impl:
+            packed, scope.packed = scope.packed, None
         if supports_laser(query, key, value, extra):
             lengths = impl._resolve_packed_seq_npu(query, key, extra)
             if lengths is not None:
                 used = lengths[1][0]
                 if 0 < used <= key.shape[1]:
                     notify("laser", query.shape[1], used)
+                    if packed is not None and packed[3:] == (query.shape[1], used):
+                        from laser_io import laser_prepacked
+
+                        notify("qkv_pack_fuse", query.shape[1], used)
+                        return laser_prepacked(*packed, impl.softmax_scale)
+                    if scope is not None and scope.impl is impl and scope.restore is not None:
+                        query, key = scope.restore(query, key)
                     return kernel(query, key, value, used, impl.softmax_scale)
+        if scope is not None and scope.impl is impl and scope.restore is not None:
+            query, key = scope.restore(query, key)
         return original(query, key, value, extra)
 
     impl._forward_prefix_kv_slice_npu = prefix
@@ -81,6 +145,38 @@ def pipelined_qkv(x, weight, table, qw, kw, norm, stream, rotate_into):
     return qr, kr, v, q, k
 
 
+def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used):
+    from dit_rope import rotate_pack_into
+    from laser_io import pack_v_chunk
+
+    main = torch.npu.current_stream(x.device)
+    total = len(x)
+    size = (total + 1023) // 1024 * 256
+    packed = x.new_empty((total, 10752))
+    q, k, v = packed.view(total, 84, 128).chunk(3, dim=1)
+    qh = x.new_empty((1, 28, (total + 255) // 256 * 256, 128))
+    kh = x.new_empty((1, 28, (used + 255) // 256 * 256, 128))
+    vh = torch.empty_like(kh, dtype=torch.float16)
+    try:
+        for start in range(0, total, size):
+            rows = slice(start, min(start + size, total))
+            torch.mm(x[rows], weight.t(), out=packed[rows])
+            side.wait_stream(main)
+            with torch.npu.stream(side):
+                count = min(size, qh.shape[2] - start)
+                rotate_pack_into(norm(q[rows], qw), table, qh, start, total, count)
+                count = min(size, kh.shape[2] - start)
+                if count > 0:
+                    rotate_pack_into(norm(k[rows], kw), table, kh, start, used, count)
+                    pack_v_chunk(packed, vh, start, used, count)
+    except BaseException:
+        side.synchronize()
+        raise
+    finally:
+        main.wait_stream(side)
+    return (qh, kh, vh), (q, k, v)
+
+
 def wrap_project(attn, apply_rope, notify, stream=None):
     original = attn._project_qkv
 
@@ -111,6 +207,20 @@ def wrap_project(attn, apply_rope, notify, stream=None):
         layer = attn.qkv_proj
         if local_projection(layer, x):
             if stream is not None:
+                scope = _pack_scope.get()
+                if scope is not None and scope.impl is attn.attention.attention:
+                    qw, kw = attn.q_norm.weight, attn.k_norm.weight
+                    heads, (q, k, v) = pipelined_qkv_pack(
+                        x, layer.weight, rope_table, qw, kw, norm, stream, scope.used)
+                    scope.packed = (*heads, len(x), scope.used)
+
+                    # Raw views need normalization and rotation only on a late metadata mismatch.
+                    def restore(query, key):
+                        return (apply_rope(norm(query[0], qw), rope_table).unsqueeze(0),
+                                apply_rope(norm(key[0], kw), rope_table).unsqueeze(0))
+
+                    scope.restore = restore
+                    return q, k, v, q, k
                 from dit_rope import rotate_into
 
                 notify("pipelined_qkv", len(x), 4)
@@ -144,7 +254,8 @@ def install_io(model, use_laser, use_rope):
 
     def notify(name, length, size):
         if name not in seen:
-            print(f"[H3] DiT {name} rows={length} size={size}", flush=True)
+            label = "used" if name == "qkv_pack_fuse" else "size"
+            print(f"[H3] DiT {name} rows={length} {label}={size}", flush=True)
             seen.add(name)
 
     if use_laser:
@@ -169,5 +280,7 @@ def install_io(model, use_laser, use_rope):
             and hasattr(impl, "_resolve_packed_seq_npu")
         ):
             wrap_laser(impl, laser, notify)
+            if use_rope and stream is not None and hasattr(attn, "_project_qkv"):
+                wrap_pack_forward(attn, impl, block.layer_index)
         if use_rope and hasattr(attn, "_project_qkv"):
             wrap_project(attn, rotate, notify, stream)

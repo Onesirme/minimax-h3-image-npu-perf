@@ -46,19 +46,39 @@ def unpack(x, total, block=32):
 
 
 def laser(q, k, v, used, scale, block=64):
-    from mindiesd.layers import _custom_ops as ops
-
     total = q.shape[1]
     qh = pack(q, total, q.dtype, block)
     kh = pack(k, used, k.dtype, block)
     vh = pack(v, used, torch.float16, block)
+    return laser_prepacked(qh, kh, vh, total, used, scale, block)
+
+
+def laser_prepacked(qh, kh, vh, total, used, scale, block=64):
+    from mindiesd.layers import _custom_ops as ops
+
     padding = (-used) % 256 or 2**31 - 1
     _, out = ops.laser_attention(
-        qh, kh, vh, None, None, None, scale * 65536, q.shape[2], "BNSD", 1.0, padding, 1, True
+        qh, kh, vh, None, None, None, scale * 65536, qh.shape[1], "BNSD", 1.0, padding, 1, True
     )
     if out.dtype != torch.bfloat16 or not out.is_contiguous():
         from mindiesd.layers.flash_attn.ascend_laser_attention import AscendLaserAttention
 
-        y = AscendLaserAttention.la_postprocess_output(out, q.dtype, total, 128)
+        y = AscendLaserAttention.la_postprocess_output(out, qh.dtype, total, 128)
         return (y.transpose(1, 2) * 256).contiguous()
     return unpack(out, total, block)
+
+@triton.jit
+def _pack_v_chunk(X, Y, start, used, padded: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    h = pid % 28
+    t = start + (pid // 28) * BLOCK + tl.arange(0, BLOCK)
+    d = tl.arange(0, 128)
+    src = t[:, None] * 10752 + 7168 + h * 128 + d[None, :]
+    dst = (h * padded + t[:, None]) * 128 + d[None, :]
+    x = tl.load(X + src, t[:, None] < used, other=0.)
+    tl.store(Y + dst, (x.to(tl.float32) * 0.00390625).to(tl.float16))
+
+
+
+def pack_v_chunk(packed, out, start, used, count):
+    _pack_v_chunk[(28 * (count // 64),)](packed, out, start, used, out.shape[2], 64)

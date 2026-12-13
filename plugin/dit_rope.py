@@ -32,3 +32,35 @@ def rotate_into(x, table, out, tile=28):
 
 def rotate(x, table, tile=28):
     return rotate_into(x, table, torch.empty_like(x), tile)
+
+
+@triton.jit
+def _rotate_store(a, b, z, Table, Y, t, valid, dst, lane, tail):
+    c = tl.load(Table + t * 96 + lane, valid, other=0.).to(tl.float32)
+    sn = tl.load(Table + t * 96 + 48 + lane, valid, other=0.).to(tl.float32)
+    u = (a * c[None, :] - b * sn[None, :]).to(tl.bfloat16).to(tl.float32)
+    v = (b * c[None, :] + a * sn[None, :]).to(tl.bfloat16).to(tl.float32)
+    tl.store(Y + dst + lane[None, :], u * 0.00390625)
+    tl.store(Y + dst + 48 + lane[None, :], v * 0.00390625)
+    tl.store(Y + dst + tail[None, :], z * 0.00390625)
+
+
+@triton.jit
+def _rotate_pack_into(X, Table, Y, start, used, padded: tl.constexpr):
+    local = tl.program_id(0)
+    t = start + local
+    head = tl.arange(0, 28)
+    src = ((local * 28 + head) * 128)[:, None]
+    dst = ((head * padded + t) * 128)[:, None]
+    valid = t < used
+    lane = tl.arange(0, 48)
+    tail = 96 + tl.arange(0, 32)
+    a = tl.load(X + src + lane[None, :], valid, other=0.).to(tl.float32)
+    b = tl.load(X + src + 48 + lane[None, :], valid, other=0.).to(tl.float32)
+    z = tl.load(X + src + tail[None, :], valid, other=0.).to(tl.float32)
+    _rotate_store(a, b, z, Table, Y, t, valid, dst, lane, tail)
+
+
+
+def rotate_pack_into(x, table, out, start, used, count):
+    _rotate_pack_into[(count,)](x, table, out, start, used, out.shape[2])

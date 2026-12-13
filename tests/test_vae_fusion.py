@@ -1,0 +1,157 @@
+"""CPU guards and opt-in parity for the released 24-block H3 decoder."""
+import json
+import os
+import runpy
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
+import vae_fusion as fusion
+
+
+class _ViT2dDecoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x_embedder = torch.nn.Linear(24, 1024, dtype=torch.bfloat16)
+
+
+class Guards(unittest.TestCase):
+    def test_disabled(self):
+        with patch.dict(os.environ, H3_VAE_FUSION="0"), torch.no_grad():
+            vae = Mock()
+            fusion.install_vae_fusion(vae)
+            self.assertEqual(vae._mock_children, {})
+
+    def test_grad_enabled(self):
+        with patch.dict(os.environ, H3_VAE_FUSION="1"), torch.enable_grad():
+            vae = Mock()
+            fusion.install_vae_fusion(vae)
+            self.assertEqual(vae._mock_children, {})
+
+    @torch.no_grad()
+    def test_cpu_unchanged(self):
+        decoder = _ViT2dDecoder()
+        weight = decoder.x_embedder.weight
+        with patch.dict(os.environ, H3_VAE_FUSION="1"):
+            fusion.install_vae_fusion(SimpleNamespace(decoder=decoder))
+        self.assertFalse(decoder._forward_pre_hooks)
+        self.assertIs(decoder.x_embedder.weight, weight)
+        self.assertFalse(hasattr(decoder, "_h3_vae_fusion"))
+
+    @torch.no_grad()
+    def test_block_fallback(self):
+        native = Mock(return_value=object())
+        norm = torch.nn.RMSNorm(1024)
+        block = SimpleNamespace(norm1=norm, norm2=norm, forward=native)
+        fusion._install_block(block)
+        for shape, dtype in (((8, 256, 1024), torch.bfloat16), ((8, 261, 1024), torch.float32),
+                             ((7, 261, 1024), torch.bfloat16), ((32, 260, 1024), torch.bfloat16),
+                             ((32, 261, 512), torch.bfloat16)):
+            x = torch.empty(shape, dtype=dtype)
+            rope = (torch.empty(1, shape[1], 1, 32, dtype=dtype),) * 2
+            self.assertIs(block.forward(x, rope), native.return_value)
+            native.assert_called_once_with(x, rope)
+            native.reset_mock()
+
+    @torch.no_grad()
+    def test_only_full_batch_fuses(self):
+        self.assertEqual(fusion._BATCHES, (32,))
+        w1 = Mock(side_effect=lambda t: torch.cat((t, t), dim=-1))
+        norm = torch.nn.RMSNorm(2)
+        block = SimpleNamespace(norm1=norm, norm2=norm, forward=Mock(), attn=None,
+                                scale1=1, scale2=1, ff=SimpleNamespace(w1=w1, w2=lambda t: t))
+        native = block.forward
+        fusion._install_block(block)
+        with patch.object(fusion, "_supported", side_effect=lambda x, rope: x.size(0) in fusion._BATCHES), (
+                patch.object(fusion, "_rms", side_effect=lambda t, w: t)
+        ), patch.object(fusion, "_attention", return_value=0):
+            block.forward(torch.ones(32, 1, 2), None)
+            self.assertEqual([call.args[0].size(0) for call in w1.call_args_list], [32])
+            for size in (8, 4, 5, 28, 29):
+                x = torch.ones(size, 1, 2)
+                self.assertIs(block.forward(x, None), native.return_value)
+                native.assert_called_once_with(x, None)
+                native.reset_mock()
+            w1.assert_called_once()
+
+    def test_full32_and_split8(self):
+        names = ("x_embedder", "attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2", "proj_out")
+        self.assertEqual([n for n in names if n.endswith(fusion.EXACT_FULL32_SUFFIXES)],
+                         ["x_embedder", "ff.w1", "proj_out"])
+        for size, parts in ((8, [8]), (28, [8, 8, 8, 4]), (29, [8, 8, 8, 5]), (32, [8] * 4)):
+            x = torch.arange(size).view(size, 1, 1)
+            linear = Mock(side_effect=lambda t: t + 1)
+            self.assertTrue(torch.equal(fusion._split8(linear, x), x + 1))
+            self.assertEqual([call.args[0].size(0) for call in linear.call_args_list], parts)
+
+
+if os.getenv("R3_VAE_NPU_PARITY") == "1":
+    class DecoderParity(unittest.TestCase):
+        @torch.inference_mode()
+        def test_full_decoder(self):
+            import torch_npu
+            from safetensors import safe_open
+
+            torch.npu.set_device(0)
+            torch.npu.config.allow_internal_format = True
+            torch.npu.reset_peak_memory_stats()
+            self.addCleanup(lambda: print(
+                f"HBM_peak_allocated_bytes={torch.npu.max_memory_allocated()} "
+                f"HBM_peak_reserved_bytes={torch.npu.max_memory_reserved()}", flush=True))
+            root = Path("/workspace/MiniMax-H3-Image/vae")
+            source = Path(os.getenv("OMNI_SOURCE", "/vllm-workspace/vllm-omni"))
+            upstream = runpy.run_path(str(source / "vllm_omni/diffusion/models/minimax_h3/image_vae.py"))
+            config = json.loads((root / "config.json").read_text())
+            decoder = upstream["_ViT2dDecoder"](config["vit_decoder_kwargs"], in_channels=config["latent_channels"])
+            with safe_open(str(root / "diffusion_pytorch_model.safetensors"), framework="pt") as state:
+                decoder.load_state_dict({k.removeprefix("decoder."): state.get_tensor(k)
+                                         for k in state.keys() if k.startswith("decoder.")}, strict=True)
+            decoder.eval().to(device="npu:0", dtype=torch.bfloat16)
+            decoder.pos_embed.restore_fp32_inv_freq()
+            torch.npu.manual_seed(42)
+            x = torch.randn(32, 24, 16, 16, device="npu:0", dtype=torch.bfloat16)
+
+            def timed(fn):
+                start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+                start.record()
+                for _ in range(7):
+                    fn()
+                end.record()
+                end.synchronize()
+                return start.elapsed_time(end)
+
+            # Production v0.8 runs the unmodified decoder on eight tiles at a time.
+            def native():
+                return torch.cat([decoder(part) for part in x.split(8)])
+
+            with torch.autocast("npu", dtype=torch.bfloat16):
+                expected = native()
+                native_ms = timed(native)
+            with patch.dict(os.environ, H3_VAE_FUSION="1"), torch.autocast("npu", dtype=torch.bfloat16):
+                vae = SimpleNamespace(decoder=decoder)
+                fusion.install_vae_fusion(vae)
+                fusion.install_vae_fusion(vae)
+                actual = decoder(x)
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertEqual(actual.dtype, expected.dtype)
+                delta = (actual.float() - expected.float()).abs()
+                peak = delta.max().item()
+                count = int((delta != 0).sum(dtype=torch.int32).item())
+                print(f"VAE_PARITY_MAX_DIFF={peak} max_abs_diff={peak} nonzero_diff_count={count}", flush=True)
+                self.assertEqual((peak, count), (0.0, 0))
+                self.assertTrue(torch.equal(actual.cpu().view(torch.int16), expected.cpu().view(torch.int16)))
+                self.assertEqual(sum(torch_npu.get_npu_format(m.weight) == 29 for m in decoder.modules()
+                                     if isinstance(m, torch.nn.Linear)), 98)
+                self.assertTrue(all("forward" in b.__dict__ for b in decoder.transformer_blocks))
+                fused_ms = timed(lambda: decoder(x))
+                print(f"7x32 tiles native_4x8_ms={native_ms:.6f} fused_ms={fused_ms:.6f} "
+                      f"speedup_ms_per_image={native_ms - fused_ms:.6f}", flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
