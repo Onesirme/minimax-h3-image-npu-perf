@@ -1,4 +1,4 @@
-"""Two independent T2I requests share only dense projections and TP collectives."""
+"""Independent T2I requests share only dense projections and TP collectives."""
 from contextvars import ContextVar
 from functools import wraps
 import os
@@ -20,9 +20,18 @@ def isolated_attention(native):
         if plans is None or q.shape[0] not in plans or not q.shape == k.shape == v.shape:
             raise ValueError("no matching TP2 document plan")
         parts = []
-        for start, end, used, cu in plans[q.shape[0]]:
-            parts.append(native(self, q[start:end], k[start:end], v[start:end],
-                                packed_total=end-start, cu_seqlens=cu, max_seqlen=used))
+        from dit_io import _pack_scope
+        scope = _pack_scope.get()
+        spans = plans[q.shape[0]]
+        if len(spans) != kw["num_requests"] or kw.get("packed_total", len(q)) != len(q):
+            raise ValueError("inconsistent TP2 document count or length")
+        for i, (start, end, used, cu) in enumerate(spans):
+            token = _pack_scope.set(scope.children[i] if scope and scope.children else None)
+            try:
+                parts.append(native(self, q[start:end], k[start:end], v[start:end],
+                                    packed_total=end-start, cu_seqlens=cu, max_seqlen=used))
+            finally:
+                _pack_scope.reset(token)
         return torch.cat(parts, dim=0)
     return split
 
@@ -59,8 +68,8 @@ def text_pair(pipeline, parsed, image):
     model = encoder.text_model
     ids = ids.to(pipeline.device, torch.long)
     # The three position axes coincide for text. Only right padding is added,
-    # so no original token can attend to it. Both rows use all encoder layers.
-    pos = torch.arange(ids.shape[1], device=ids.device).view(1, 1, -1).expand(3, 2, -1)
+    # so no original token can attend to it. All rows use all encoder layers.
+    pos = torch.arange(ids.shape[1], device=ids.device).view(1, 1, -1).expand(3, len(parsed), -1)
     states = model(model.embed_tokens(ids), pos).to(torch.bfloat16)
     states = image._broadcast_tensor(states, dtype=torch.bfloat16, device=pipeline.device)
     print(f"[H3] shared encoder batch={tuple(ids.shape)}", flush=True)
@@ -93,6 +102,7 @@ def denoise_pair(pipeline, parsed, image):
     grid = torch.tensor(sigmas, device=device, dtype=torch.float32)
     delta = grid[:-1] - grid[1:]
     audio = torch.empty((0, image.MINIMAX_H3_AUDIO_ROW_WIDTH), device=device, dtype=torch.float32)
+    batch = len(parsed)
     steps = parsed[0]["steps"]
     marker = _layout.set(documents(branches, device))
     try:
@@ -101,11 +111,11 @@ def denoise_pair(pipeline, parsed, image):
                 ensure_layout(pipeline)
             for step in range(steps):
                 image.check_request_cancellation()
-                t = [1.0 - sigmas[step]] * 2
+                t = [1.0 - sigmas[step]] * batch
                 args = minimax_h3_batched_forward_kwargs(
-                    branches=branches, video_rows=rows, audio_rows=[audio, audio],
-                    t_video=t, t_audio=t, imgvid_cond_timesteps=[image.MINIMAX_H3_IMGVID_COND_TIMESTEP]*2,
-                    audio_ref_cond_timesteps=[1.0]*2)
+                    branches=branches, video_rows=rows, audio_rows=[audio] * batch,
+                    t_video=t, t_audio=t, imgvid_cond_timesteps=[image.MINIMAX_H3_IMGVID_COND_TIMESTEP] * batch,
+                    audio_ref_cond_timesteps=[1.0] * batch)
                 args["skip_mask_out_condition"] = True
                 velocity, _ = pipeline.transformer(pdd_step=step, **args)
                 for target, update in zip(rows, velocity.split([r.shape[0] for r in rows])):
@@ -113,6 +123,9 @@ def denoise_pair(pipeline, parsed, image):
                 bar.update()
     finally:
         _layout.reset(marker)
+    table = getattr(pipeline, "_h3_table", None)
+    if table is not None:
+        table.finish()
     return rows
 
 
@@ -143,10 +156,10 @@ def register_pair():
             return original(self, request)
         singles = [type(request)(requests=[req]) for req in request.requests]
         parsed = [self._parse_request(single) for single in singles]
-        if (len(parsed) != 2 or any(p["references"] or p["output_type"] == "latent" for p in parsed)
-                or any(parsed[0][k] != parsed[1][k] for k in ("width", "height", "steps", "canvas"))):
+        if (not 2 <= len(parsed) <= int(os.environ["H3_WAVE"]) or any(p["references"] or p["output_type"] == "latent" for p in parsed)
+                or any(parsed[0][k] != p[k] for p in parsed[1:] for k in ("width", "height", "steps", "canvas"))):
             return [original(self, s) for s in singles]
-        print(f"[H3] paired DiT: requests=2 steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
+        print(f"[H3] paired DiT: requests={len(parsed)} steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
         rows = denoise_pair(self, parsed, image)
         return [image.DiffusionOutput(output=decode(self, r, p, image)) for r, p in zip(rows, parsed)]
 

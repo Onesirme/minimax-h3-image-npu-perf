@@ -39,7 +39,7 @@ class Launcher(unittest.TestCase):
             launch.main()
 
     def test_placement_flags(self):
-        for env, expected in [({}, "1"), ({"H3_WAVE": "2"}, "0"),
+        for env, expected in [({}, "1"),
                               ({"H3_NZ": "0"}, "0"), ({"H3_DEVICES": "1"}, "0")]:
             env.update(H3_ADALN_HOST="1", H3_REPLICATE="1")
             with patch.dict(os.environ, env, clear=True), patch.object(launch, "visible_count", return_value=2), \
@@ -98,7 +98,7 @@ class Launcher(unittest.TestCase):
 
     def test_gate_overlap_controls(self):
         for env in ({"H3_GATE_OVERLAP": "0"}, {"H3_REDUCE_CHUNKS": "1"}, {"H3_GATE_PAD": "0"},
-                    {"H3_CHAIN": "0"}, {"H3_WAVE": "2"}, {"H3_DEVICES": "4"}):
+                    {"H3_CHAIN": "0"}, {"H3_DEVICES": "4"}):
             with self.subTest(env=env), patch.dict(os.environ, {"H3_GATE_OVERLAP": "1", **env}, clear=True), \
                     patch.object(launch, "visible_count", return_value=2), patch("builtins.print"), \
                     patch.object(sys, "argv", ["launch.py", "--dry-run"]):
@@ -149,15 +149,18 @@ class Launcher(unittest.TestCase):
             run.assert_not_called()
 
     def test_wave_config(self):
-        with patch.dict(os.environ, {"H3_WAVE":"2", "H3_DEVICES":"2"}, clear=True), \
-                patch.object(sys, "argv", ["launch.py", "--dry-run"]), patch("builtins.print") as log:
-            launch.main()
-            self.assertIn("--max-num-seqs 2 --request-batch-max-wait-ms 35", log.call_args.args[0])
-            self.assertEqual(os.environ["H3_HOST_LAYERS"], "10")
-            self.assertEqual(os.environ["H3_VISION_HOST"], "0")
-            self.assertEqual(os.environ["H3_QKV_PIPE"], "0")
-            self.assertEqual(os.environ["H3_GATE_PAD"], "0")
-        for env in ({"H3_WAVE":"3"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
+        for wave in (2, 3, 4, 5):
+            with self.subTest(wave=wave), patch.dict(os.environ, {"H3_WAVE": str(wave)}, clear=True), \
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"]), patch("builtins.print") as log:
+                launch.main()
+                self.assertIn(f"--max-num-seqs {wave} --request-batch-max-wait-ms 10", log.call_args.args[0])
+                self.assertEqual(os.environ["H3_HOST_LAYERS"], "0")
+                self.assertEqual(os.environ["H3_REDUCE_CHUNKS"], "4")
+                for flag in ("VISION_HOST", "ADALN_HOST", "CHAIN", "GATE_PAD", "GATE_OVERLAP",
+                             "DIT_ROPE", "QKV_PIPE", "QKV_PACK_FUSE", "LASER_IO", "VAE_FUSION",
+                             "VAE_FULL_BATCH", "DIRECT_PNG", "FAST_JSON", "ASYNC_POSTPROC"):
+                    self.assertEqual(os.environ["H3_" + flag], "1", flag)
+        for env in ({"H3_WAVE":"0"}, {"H3_WAVE":"6"}, {"H3_WAVE":"2","H3_DEVICES":"1"}, {"H3_WAIT_MS":"-1"},
                     {"H3_REDUCE_CHUNKS":"5"}, {"H3_PAIR_TEXT":"bad"}, {"H3_CHAIN":"-1"},
                     {"H3_NZ":"0","H3_REDUCE_CHUNKS":"2"}, {"H3_LASER_IO":"9"}, {"H3_DIT_ROPE":"bad"},
                     {"H3_QKV_PACK_FUSE":"2"}, {"H3_QKV_PIPE":"2"}, {"H3_GATE_PAD":"bad"}, {"H3_GATE_OVERLAP":"bad"}):

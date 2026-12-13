@@ -176,7 +176,7 @@ def row_assembler(native, blend):
 def register():
     from vllm_omni.diffusion.models.minimax_h3 import encoder, image_vae
 
-    if os.getenv("H3_WAVE") == "2":
+    if int(os.getenv("H3_WAVE", "1")) >= 2:
         from image_wave import register_pair
         register_pair()
 

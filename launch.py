@@ -67,7 +67,7 @@ def main():
             print("[H3] no bundled text_encoder, relying on the official local cache", file=sys.stderr)
     try:
         wave = int(os.getenv("H3_WAVE", "1"))
-        layers = int(os.getenv("H3_HOST_LAYERS", "10" if n == 2 and wave == 2 else "0"))
+        layers = int(os.getenv("H3_HOST_LAYERS", "0"))
         chunk = int(os.getenv("H3_TILE_CHUNK", "32" if n == 2 else "0"))
         if not 0 <= chunk <= 256:
             p.error("H3_TILE_CHUNK must be in [0,256]")
@@ -83,18 +83,18 @@ def main():
                 p.error(f"{key} must be 0 or 1")
         parallel = profile(n, layers)
         os.environ["H3_VISION_HOST"] = os.getenv("H3_VISION_HOST", "0" if layers else "1") if n == 2 else "0"
-        wait = int(os.getenv("H3_WAIT_MS", "35"))
+        wait = int(os.getenv("H3_WAIT_MS", "10" if wave >= 2 else "35"))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
         chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
         if chunks not in (1, 2, 3, 4) or (chunks > 1 and not can_chunk):
             p.error("H3_REDUCE_CHUNKS must be 1..4, and chunking requires TP2 and H3_NZ=1")
         os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
         os.environ["H3_CHAIN"] = os.getenv("H3_CHAIN", "1") if can_chunk else "0"
-        if wave not in (1, 2) or (wave == 2 and n != 2) or not 0 <= wait <= 500:
-            p.error("H3_WAVE=2 needs TP2, H3_WAVE must be 1 or 2 and H3_WAIT_MS in [0,500]")
+        if wave not in (1, 2, 3, 4, 5) or (wave >= 2 and n != 2) or not 0 <= wait <= 500:
+            p.error("H3_WAVE>=2 needs TP2, H3_WAVE must be 1..5 and H3_WAIT_MS in [0,500]")
         os.environ["H3_WAVE"] = str(wave)
-        if wave == 2:
-            parallel += ["--max-num-seqs", "2", "--request-batch-max-wait-ms", str(wait)]
+        if wave >= 2:
+            parallel += ["--max-num-seqs", str(wave), "--request-batch-max-wait-ms", str(wait)]
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
@@ -107,7 +107,7 @@ def main():
     os.environ["H3_LASER_IO"] = os.getenv("H3_LASER_IO", "1") if use_laser else "0"
     os.environ["H3_DIT_ROPE"] = os.getenv("H3_DIT_ROPE", "1") if can_chunk else "0"
     for key, dependency in (("H3_QKV_PIPE", "H3_DIT_ROPE"), ("H3_GATE_PAD", "H3_CHAIN")):
-        os.environ[key] = os.getenv(key, "1") if wave == 1 and os.environ[dependency] == "1" else "0"
+        os.environ[key] = os.getenv(key, "1") if os.environ[dependency] == "1" else "0"
     fuse = use_laser and os.environ["H3_QKV_PIPE"] == os.environ["H3_DIT_ROPE"] == "1"
     os.environ["H3_QKV_PACK_FUSE"] = os.getenv("H3_QKV_PACK_FUSE", "1") if fuse else "0"
     os.environ["H3_GATE_OVERLAP"] = (
@@ -116,8 +116,8 @@ def main():
         and os.environ["H3_CHAIN"] == "1" else "0"
     )
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
-    for key, default in (("H3_ADALN_HOST", "1"), ("H3_REPLICATE", "0")):
-        os.environ[key] = os.getenv(key, default) if wave == 1 and can_chunk else "0"
+    os.environ["H3_ADALN_HOST"] = os.getenv("H3_ADALN_HOST", "1") if can_chunk else "0"
+    os.environ["H3_REPLICATE"] = os.getenv("H3_REPLICATE", "0") if wave == 1 and can_chunk else "0"
     os.environ["H3_TILE_BATCH"] = str(min(batch, chunk) if n == 2 and chunk else 1)
     os.environ["H3_VAE_SPLIT_LINEAR"] = os.getenv("H3_VAE_SPLIT_LINEAR", "1") if n == 2 else "0"
     fusion_default = "1" if os.getenv("H3_VAE_SPLIT_LINEAR", "1") == "1" else "0"
@@ -138,7 +138,7 @@ def main():
            "--middleware", "h3_alias.ImageModelAlias",
            "--enforce-eager", "--disable-multithread-weight-load",
            "--init-timeout", "3600", "--stage-init-timeout", "3600", *parallel]
-    print(f"[H3] logical devices={n}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}, "
+    print(f"[H3] logical devices={n}, wave={wave}, host layers/rank={layers}, row fusion={os.getenv('H3_ROWS','1')}, "
           f"pack={os.getenv('H3_PACK', '1')}, VAE tiles/rank/chunk={os.environ['H3_TILE_CHUNK']}",
           flush=True)
     if n == 1:

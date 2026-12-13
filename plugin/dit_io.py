@@ -14,6 +14,7 @@ class _PackScope:
     used: int
     packed: tuple | None = None
     restore: object = None
+    children: tuple = ()
 
 
 _pack_scope = ContextVar("h3_qkv_pack", default=None)
@@ -28,6 +29,7 @@ def wrap_pack_forward(attn, impl, layer_index):
         used = kw.get("max_seqlen")
         cu = kw.get("cu_seqlens")
         scope = None
+        requests = kw.get("num_requests", 1)
         if (
             not torch.is_grad_enabled()
             and all(os.getenv(key) == "1" for key in (
@@ -37,17 +39,29 @@ def wrap_pack_forward(attn, impl, layer_index):
             and kw.get("reference_kv_state") is None and not kw.get("reference_kv_compact")
             and kw.get("reference_kv_layer_index", layer_index) == layer_index
             and kw.get("attn_metadata") is None and scale == 256
-            and kw.get("num_requests", 1) == 1 and kw.get("sp_seq_lens") is None
+            and kw.get("sp_seq_lens") is None
             and not attn.attention.use_ring
             and attn.attention.effective_attention()[0] is impl
-            and x.ndim == 2 and 16384 <= len(x) <= 32768
+            and x.ndim == 2 and 16384 <= len(x) <= 65535
             and kw.get("packed_total") in (None, len(x))
             and isinstance(used, int) and 0 < used <= len(x) and cu is not None
         ):
-            extra = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=used, max_seqlen_k=used)
-            probe = x.unsqueeze(0)
-            if impl._resolve_packed_seq_npu(probe, probe, extra) is not None:
-                scope = _PackScope(impl, used)
+            spans = [(0, len(x), used, cu)]
+            if requests > 1:
+                from image_wave import _layout
+                spans = (_layout.get() or {}).get(len(x), ())
+            children = []
+            for start, end, valid, bounds in spans:
+                if not (16384 <= end - start <= 32768 and 0 < valid <= end - start):
+                    break
+                extra = dict(cu_seqlens_q=bounds, cu_seqlens_k=bounds,
+                             max_seqlen_q=valid, max_seqlen_k=valid)
+                probe = x[start:end].unsqueeze(0)
+                if impl._resolve_packed_seq_npu(probe, probe, extra) is None:
+                    break
+                children.append(_PackScope(impl, valid))
+            if len(children) == len(spans) == requests:
+                scope = children[0] if requests == 1 else _PackScope(impl, used, children=tuple(children))
         token = _pack_scope.set(scope)
         try:
             return original(x, **kw)
@@ -112,7 +126,7 @@ def local_projection(layer, x):
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     return (
-        len(x) < 32768
+        len(x) <= 65536
         and x.shape[1] == 5376
         and x.is_contiguous()
         and layer.weight.shape == (10752, 5376)
@@ -145,14 +159,15 @@ def pipelined_qkv(x, weight, table, qw, kw, norm, stream, rotate_into):
     return qr, kr, v, q, k
 
 
-def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used):
+def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None):
     from dit_rope import rotate_pack_into
     from laser_io import pack_v_chunk
 
     main = torch.npu.current_stream(x.device)
     total = len(x)
     size = (total + 1023) // 1024 * 256
-    packed = x.new_empty((total, 10752))
+    if packed is None:
+        packed = x.new_empty((total, 10752))
     q, k, v = packed.view(total, 84, 128).chunk(3, dim=1)
     qh = x.new_empty((1, 28, (total + 255) // 256 * 256, 128))
     kh = x.new_empty((1, 28, (used + 255) // 256 * 256, 128))
@@ -210,16 +225,30 @@ def wrap_project(attn, apply_rope, notify, stream=None):
                 scope = _pack_scope.get()
                 if scope is not None and scope.impl is attn.attention.attention:
                     qw, kw = attn.q_norm.weight, attn.k_norm.weight
-                    heads, (q, k, v) = pipelined_qkv_pack(
-                        x, layer.weight, rope_table, qw, kw, norm, stream, scope.used)
-                    scope.packed = (*heads, len(x), scope.used)
 
-                    # Raw views need normalization and rotation only on a late metadata mismatch.
-                    def restore(query, key):
-                        return (apply_rope(norm(query[0], qw), rope_table).unsqueeze(0),
-                                apply_rope(norm(key[0], kw), rope_table).unsqueeze(0))
+                    def pack(child, rows, buf=None):
+                        table = rope_table[rows]
+                        heads, raw = pipelined_qkv_pack(
+                            x[rows], layer.weight, table, qw, kw, norm, stream, child.used, buf)
+                        child.packed = (*heads, len(table), child.used)
 
-                    scope.restore = restore
+                        # Restore only this document on a late metadata mismatch.
+                        def restore(query, key):
+                            return (apply_rope(norm(query[0], qw), table).unsqueeze(0),
+                                    apply_rope(norm(key[0], kw), table).unsqueeze(0))
+
+                        child.restore = restore
+                        return raw
+
+                    if scope.children:
+                        from image_wave import _layout
+                        packed = x.new_empty((len(x), 10752))
+                        for child, (start, end, _, _) in zip(scope.children, _layout.get()[len(x)], strict=True):
+                            pack(child, slice(start, end), packed[start:end])
+                        q, k, v = packed.view(len(x), 84, 128).chunk(3, dim=1)
+                        notify("wave_qkv_pack", len(x), len(scope.children))
+                    else:
+                        q, k, v = pack(scope, slice(None))
                     return q, k, v, q, k
                 from dit_rope import rotate_into
 
