@@ -37,7 +37,6 @@ def project_gated(x, weight, reduce_async, chunks, args, side):
     r, g, w, shift, scale, idx, eps = args
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
     buf, o, y = (torch.empty_like(r) for _ in range(3))
-    buf.record_stream(side)
     main = torch.npu.current_stream()
     pending = []
     side.wait_stream(main)

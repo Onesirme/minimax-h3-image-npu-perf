@@ -157,7 +157,6 @@ def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used):
     qh = x.new_empty((1, 28, (total + 255) // 256 * 256, 128))
     kh = x.new_empty((1, 28, (used + 255) // 256 * 256, 128))
     vh = torch.empty_like(kh, dtype=torch.float16)
-    packed.record_stream(side)
     try:
         for start in range(0, total, size):
             rows = slice(start, min(start + size, total))

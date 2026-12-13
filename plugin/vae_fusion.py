@@ -115,7 +115,9 @@ def _install_block(block):
         if not _supported(x, rope) or w1.device != x.device:
             return native(x, rope)
         x = x + _attention(block.attn, _rms(x, w1), rope) * block.scale1
-        gate, up = block.ff.w1(_rms(x, w2)).chunk(2, dim=-1)
+        hidden = _rms(x, w2)
+        projected = block.ff.w1(hidden) if x.size(0) == 32 else _split8(block.ff.w1, hidden)
+        gate, up = projected.chunk(2, dim=-1)
         return x + _split8(block.ff.w2, F.silu(gate).mul_(up)) * block.scale2
 
     block._h3_fused_forward = forward

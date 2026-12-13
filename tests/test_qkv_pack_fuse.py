@@ -33,6 +33,17 @@ class PackScopeTest(unittest.TestCase):
         self.kw = dict(max_seqlen=16504, cu_seqlens=torch.empty(3), reference_kv_layer_index=2)
         self.x = torch.empty(16528, 5376, device="meta")
 
+    def test_pack_waits_for_side(self):
+        from contextlib import nullcontext
+
+        main, side = Mock(), Mock()
+        npu = NS(current_stream=lambda _: main, stream=lambda _: nullcontext())
+        x = torch.ones(2, 2)
+        with patch.object(torch, "npu", npu, create=True), patch.dict(
+                sys.modules, dit_rope=NS(rotate_pack_into=Mock()), laser_io=NS(pack_v_chunk=Mock())):
+            io.pipelined_qkv_pack(x, torch.ones(10752, 2), None, None, None, lambda t, w: t, side, 2)
+        main.wait_stream.assert_called_once_with(side)
+
     @torch.no_grad()
     def test_reset(self):
         self.assertIs(self.attn.forward(self.x, **self.kw).impl, self.impl)

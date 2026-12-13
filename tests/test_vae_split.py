@@ -240,16 +240,28 @@ class SplitVAE(unittest.TestCase):
     def test_fusion_owns_projection_splits(self):
         decoder = self.owner.decoder
         decoder._h3_vae_fusion = decoder._h3_fusion_ready = True
+        observed = {layer: [] for name, layer in self.layers.items()
+                    if name.endswith(("x_embedder", "ff.w1", "proj_out"))}
+        native = nn.Linear.forward
+
+        def observe(layer, x):
+            if layer in observed:
+                observed[layer].append(x.size(0))
+            return native(layer, x)
+
         stream = io.StringIO()
         with patch.dict(os.environ, H3_VAE_SPLIT_LINEAR="1", H3_VAE_FUSION="1"), (
                 patch.object(vae_split, "_eligible", return_value=(self.owner, self.layers))
-        ), torch.inference_mode(), redirect_stdout(stream):
+        ), patch.object(nn.Linear, "forward", observe), torch.inference_mode(), redirect_stdout(stream):
             with vae_split.split_linear_decode(None, [], self.owner._decode_tile, 32, 8) as (decode, batch):
                 self.assertEqual(batch, 32)
                 self.assertNotIn("forward", decoder.__dict__)
-                self.assertTrue(all("forward" not in layer.__dict__ for layer in self.layers.values()))
                 for size in (32, 29, 28):
                     decode(self.z[:size])
+        self.assertEqual(len(observed), 26)
+        for sizes in observed.values():
+            self.assertEqual(sizes, [32, 8, 8, 8, 5, 8, 8, 8, 4])
+        self.assertTrue(all("forward" not in layer.__dict__ for layer in self.layers.values()))
         self.assertEqual(self.owner.seen, [32, 29, 28])
         self.assertIn("fusion=1 hit=1 fallback=0", stream.getvalue())
 

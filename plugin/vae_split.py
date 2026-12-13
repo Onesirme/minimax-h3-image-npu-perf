@@ -142,6 +142,21 @@ class _Request:
                 return torch.cat([original(part) for part in parts], dim=0)
             self.replace(module, wrap)
 
+    def install_fused_tails(self, linears):
+        from vae_fusion import EXACT_FULL32_SUFFIXES, _split8
+
+        for name, module in linears.items():
+            if not name.endswith(EXACT_FULL32_SUFFIXES):
+                continue
+
+            def wrap(x, original=module.forward):
+                # Fused FF w1 already passes individual slices on the tail.
+                if (threading.get_ident() != self.thread or not self.active
+                        or self.batch == 32 or x.size(0) != self.batch):
+                    return original(x)
+                return _split8(original, x)
+            self.replace(module, wrap)
+
     def restore(self):
         for module, existed, previous in reversed(self.saved):
             if existed:
@@ -183,13 +198,14 @@ def split_linear_decode(source, tiles, fn, chunk, batch):
     if not lock.acquire(blocking=False):
         yield fn, batch
         return
-    # Fusion owns all 72 split8 projections and leaves EXACT_FULL32_SUFFIXES intact.
     # Keep the outer 32-tile transport without wrapping decoder.forward a second time.
     fused = os.getenv("H3_VAE_FUSION") == "1" and getattr(owner.decoder, "_h3_vae_fusion", False)
     request = _Request(owner, fn, {} if fused else linears)
     success = False
     try:
-        if not fused:
+        if fused:
+            request.install_fused_tails(linears)
+        else:
             request.install()
         yield request.decode, 32
         success = True

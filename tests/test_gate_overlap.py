@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -35,6 +35,19 @@ class GateOverlap(unittest.TestCase):
                 patch.object(block_chain, 'gate_impl', side_effect=lambda native, opt: native):
             block_chain.install_chain(model, ops)
             return model.forward(x=torch.tensor(2.0, dtype=dtype))
+
+    def test_project_gated_waits_for_side(self):
+        from contextlib import nullcontext
+        from tp_overlap import project_gated
+
+        main, side = Mock(), Mock()
+        npu = NS(current_stream=lambda: main, stream=lambda _: nullcontext())
+        x = torch.ones(2, 2)
+        args = (x, None, None, None, None, torch.arange(2), 1e-5)
+        with patch.object(torch, "npu", npu, create=True), patch.dict(
+                sys.modules, gate_pad=NS(padded_norm_into=Mock())):
+            project_gated(x, x, Mock(), 2, args, side)
+        main.wait_stream.assert_called_once_with(side)
 
     def test_vdn_fallback(self):
         self.assertEqual(self.run_case('1', object()).item(), 14)

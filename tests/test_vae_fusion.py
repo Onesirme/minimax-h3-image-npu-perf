@@ -58,6 +58,21 @@ class Guards(unittest.TestCase):
             native.assert_called_once_with(x, rope)
             native.reset_mock()
 
+    @torch.no_grad()
+    def test_fused_w1_tail_split8(self):
+        w1 = Mock(side_effect=lambda t: torch.cat((t, t), dim=-1))
+        norm = torch.nn.RMSNorm(2)
+        block = SimpleNamespace(norm1=norm, norm2=norm, forward=Mock(), attn=None,
+                                scale1=1, scale2=1, ff=SimpleNamespace(w1=w1, w2=lambda t: t))
+        fusion._install_block(block)
+        with patch.object(fusion, "_supported", return_value=True), (
+                patch.object(fusion, "_rms", side_effect=lambda t, w: t)
+        ), patch.object(fusion, "_attention", return_value=0):
+            for size, parts in ((32, [32]), (28, [8, 8, 8, 4]), (29, [8, 8, 8, 5])):
+                w1.reset_mock()
+                block.forward(torch.ones(size, 1, 2), None)
+                self.assertEqual([call.args[0].size(0) for call in w1.call_args_list], parts)
+
     def test_full32_and_split8(self):
         names = ("x_embedder", "attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2", "proj_out")
         self.assertEqual([n for n in names if n.endswith(fusion.EXACT_FULL32_SUFFIXES)],
