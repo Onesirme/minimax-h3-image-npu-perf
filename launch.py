@@ -74,7 +74,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT",
+        for key in ("H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
                     "H3_QKV_PIPE", "H3_QKV_PACK_FUSE", "H3_GATE_PAD", "H3_GATE_OVERLAP", "H3_ADALN_HOST", "H3_REPLICATE",
                     "H3_VAE_SPLIT_LINEAR", "H3_VAE_FUSION", "H3_VAE_FULL_BATCH",
@@ -85,9 +85,9 @@ def main():
         os.environ["H3_VISION_HOST"] = os.getenv("H3_VISION_HOST", "0" if layers else "1") if n == 2 else "0"
         wait = int(os.getenv("H3_WAVE_WAIT_MS", os.getenv("H3_WAIT_MS", "250")))
         can_chunk = n == 2 and os.getenv("H3_NZ", "1") == "1"
-        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "4" if can_chunk else "1"))
-        if chunks not in (1, 2, 3, 4) or (chunks > 1 and not can_chunk):
-            p.error("H3_REDUCE_CHUNKS must be 1..4, and chunking requires TP2 and H3_NZ=1")
+        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "8" if can_chunk else "1"))
+        if chunks not in (1, 2, 3, 4, 6, 8) or (chunks > 1 and not can_chunk):
+            p.error("H3_REDUCE_CHUNKS must be 1,2,3,4,6,8, and chunking requires TP2 and H3_NZ=1")
         os.environ["H3_REDUCE_CHUNKS"] = str(chunks)
         os.environ["H3_CHAIN"] = os.getenv("H3_CHAIN", "1") if can_chunk else "0"
         if wave not in (1, 2, 3, 4, 5) or (wave >= 2 and n != 2) or not 0 <= wait <= 500:
@@ -100,7 +100,7 @@ def main():
     except ValueError as error:
         p.error(str(error))
     os.environ["H3_HOST_LAYERS"] = str(layers)
-    for key in ("H3_NZ", "H3_PIN", "H3_LASER", "H3_PREFETCH"):
+    for key in ("H3_ASCENDC", "H3_NZ", "H3_PIN", "H3_LASER", "H3_PREFETCH"):
         os.environ[key] = os.getenv(key, "1") if n == 2 else "0"
     if os.environ["H3_LASER"] == "1":
         os.environ.setdefault("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
@@ -150,6 +150,9 @@ def main():
           f"FA={os.environ.get('MINDIE_SD_FA_TYPE', 'native')}", flush=True)
     print(shlex.join(cmd), flush=True)
     if not args.dry_run:
+        if os.environ["H3_ASCENDC"] == "1":
+            from plugin.ascendc_runtime import load
+            load(build=True)
         os.execv(sys.executable, cmd)
 
 

@@ -33,6 +33,13 @@ def padded_norm(r, g, b, w, h, s, i, eps):
 
 
 def padded_norm_into(r, g, b, w, h, s, i, eps, o, y):
+    from ctypes import c_float
+    from ascendc_runtime import run
+    if (r.ndim == 2 and len(r) > 0 and r.shape == b.shape == o.shape == y.shape == (len(r), 5376)
+            and w.shape == (5376,) and i.shape == (len(r),)
+            and all(t.ndim == 2 and t.shape[1] == 5376 and t.stride(1) == 1 for t in (g, h, s))
+            and run("gate", (r, g, b, w, h, s, i, o, y), len(r), i.element_size() // 4, c_float(eps))):
+        return o, y
     _gate[(r.shape[0],)](
         r,
         g,

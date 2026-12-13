@@ -41,6 +41,10 @@ def pack(x, used, dtype, block=32):
 def unpack(x, total, block=32):
     _, heads, padded, width = x.shape
     y = x.new_empty((1, total, heads, width), dtype=torch.bfloat16)
+    from ascendc_runtime import run
+    if (x.shape == (1, 28, padded, 128) and 0 < total <= padded and padded % 32 == 0
+            and run("unpack", (x, y), total, padded)):
+        return y
     _unpack[(heads * triton.cdiv(total, block),)](x, y, total, padded, heads, block)
     return y
 

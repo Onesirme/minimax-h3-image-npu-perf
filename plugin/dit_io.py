@@ -159,7 +159,9 @@ def pipelined_qkv(x, weight, table, qw, kw, norm, stream, rotate_into):
     return qr, kr, v, q, k
 
 
-def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None):
+def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None, eps=None):
+    from ctypes import c_float
+    from ascendc_runtime import run
     from dit_rope import rotate_pack_into
     from laser_io import pack_v_chunk
 
@@ -179,6 +181,11 @@ def pipelined_qkv_pack(x, weight, table, qw, kw, norm, side, used, packed=None):
             side.wait_stream(main)
             with torch.npu.stream(side):
                 count = min(size, qh.shape[2] - start)
+                if (eps is not None and 0 < used <= total and table.shape == (total, 96)
+                        and qh.shape == kh.shape and qw.numel() == kw.numel() == 128
+                        and run("pack", (packed, qw, kw, table, qh, kh, vh),
+                                start, count, total, used, qh.shape[2], c_float(eps))):
+                    continue
                 rotate_pack_into(norm(q[rows], qw), table, qh, start, total, count)
                 count = min(size, kh.shape[2] - start)
                 if count > 0:
@@ -229,7 +236,7 @@ def wrap_project(attn, apply_rope, notify, stream=None):
                     def pack(child, rows, buf=None):
                         table = rope_table[rows]
                         heads, raw = pipelined_qkv_pack(
-                            x[rows], layer.weight, table, qw, kw, norm, stream, child.used, buf)
+                            x[rows], layer.weight, table, qw, kw, norm, stream, child.used, buf, eps=eps)
                         child.packed = (*heads, len(table), child.used)
 
                         # Restore only this document on a late metadata mismatch.
