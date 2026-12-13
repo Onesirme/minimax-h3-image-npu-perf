@@ -1,0 +1,307 @@
+"""TP2 1+15 HTTP simulation. Run under coord.py bench with taskset -c 0."""
+import asyncio
+import base64
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+import aiohttp
+import numpy as np
+import psutil
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = Path("/workspace/.op_coord/tmp/v12_r20")
+MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
+REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
+SOLO_REF = OUT.parent / "v11_final_eval/v11_zh4k-001.png"
+SOLO = OUT / "solo_zh4k-001.png"
+PNG = OUT / "wave3_15img_002.png"
+LOG = OUT / "server.log"
+RESULT = OUT / "result.json"
+clock = time.monotonic
+
+
+def payloads():
+    from tokenizers import Tokenizer
+    data = [json.loads(s) for s in Path("/workspace/h3-eval/prompts.jsonl").read_text().splitlines() if s.strip()]
+    print("INPUT", [(x["session_id"], x["extra"]["seed"]) for x in data[:2]])
+    tok = Tokenizer.from_file(str(MODEL / "tokenizer/tokenizer.json"))
+
+    def count(text):
+        return len(tok.encode(text, add_special_tokens=False).ids)
+
+    bodies, pads = [], []
+    for i in range(1, 16):
+        j = (i - 1) % 2
+        case = data[j]
+        prompt = case["text"]
+        long = i >= 5 and i % 2 == 1
+        if long:
+            prompt += "。" + "远处天空色彩柔和，近景细节清晰，光影自然，画面层次丰富。" * 10
+        # Solo presentation lengths of the two public cases are 120 and 104.
+        used = 16384 + (120, 104)[j] + count(prompt) - count(case["text"])
+        pads.append((used + 255) // 256 * 256)
+        assert pads[-1] == (16896 if long else 16640), (i, used, pads)
+        bodies.append(dict(model="MiniMax-H3-Image", prompt=prompt, **case["extra"]))
+    print("TOKENIZER_PADDED", pads, "REF", REF.is_file())
+    return bodies, pads
+
+
+class Monitor(threading.Thread):
+    def __init__(self, pid):
+        super().__init__(daemon=True)
+        self.root = psutil.Process(pid)
+        self.phase = "startup"
+        self.stop_event = threading.Event()
+        self.peaks = {}
+        self.children_seen = set()
+        self.error = None
+
+    def run(self):
+        try:
+            with (OUT / "npu-smi.log").open("w") as raw, (OUT / "samples.jsonl").open("w") as lines:
+                while not self.stop_event.is_set():
+                    t, phase = clock(), self.phase
+                    tree = [self.root] + self.root.children(recursive=True)
+                    self.children_seen.update(tree[1:])
+                    rss = 0
+                    for p in tree:
+                        try:
+                            rss += p.memory_info().rss
+                        except psutil.NoSuchProcess:
+                            pass
+                    smi = subprocess.check_output(["npu-smi", "info"], timeout=10, text=True)
+                    print(t, phase, smi, file=raw, flush=True)
+                    dies = re.findall(r"\|\s*\d+\s+Ascend910\S*\s*\|[^|]*\|\s*([\d.-]+)\s+(\d+)", smi)
+                    hbm = list(map(int, re.findall(r"(\d+)\s*/\s*65536\s*\|", smi)))[:2]
+                    assert len(hbm) == 2 and dies, smi
+                    vals = dict(rss_gib=rss / 2**30, die0_mib=hbm[0], die1_mib=hbm[1],
+                                temp_c=max(int(v) for _, v in dies),
+                                power_w=max(float(v) for v, _ in dies if v != "-"))
+                    print(json.dumps(dict(t=t, phase=phase, **vals)), file=lines, flush=True)
+                    for key in (phase, "overall"):
+                        peak = self.peaks.setdefault(key, {})
+                        for name, value in vals.items():
+                            peak[name] = max(peak.get(name, 0), value)
+                    self.stop_event.wait(max(0, t + 2 - clock()))
+        except Exception:
+            self.error = traceback.format_exc()
+            print(self.error)
+
+
+def compare(image, reference):
+    def read(path):
+        with Image.open(path) as im:
+            assert im.size == (4096, 4096) and im.format == "PNG"
+            return np.asarray(im.convert("RGB"), dtype=np.float32)
+
+    def scores(x, y):
+        def dot(a, b):
+            return np.sum(a * b, dtype=np.float64)
+        d = x - y
+        mse = dot(d, d) / x.size
+        return (10 * math.log10(255**2 / mse) if mse else "inf",
+                dot(x, y) / math.sqrt(dot(x, x) * dot(y, y)))
+
+    a, b = read(image), read(reference)
+    psnr, cos = scores(a, b)
+    macro = [x.reshape(64, 64, 64, 64, 3).mean(axis=(1, 3), dtype=np.float64) for x in (a, b)]
+    mpsnr, mcos = scores(*macro)
+    return dict(psnr_db=psnr, cos=cos, macro64_psnr_db=mpsnr, macro64_cos=mcos)
+
+
+def groups(offset, done):
+    text = LOG.read_bytes()[offset:].decode(errors="replace")
+    (OUT / "formal.log").write_text(text)
+    counts = [int(n) for n in re.findall(r"paired DiT: requests=(\d+)", text)]
+    admissions = [min(3, int(n)) for n in re.findall(r"admission wait done waiting=(\d+)", text)]
+    print("ADMISSION", admissions, "TP2_PAIRED", counts)
+    if sum(admissions) == 15 and [n for n in admissions if n > 1 for _ in range(2)] == counts:
+        sizes = admissions
+    else:
+        sizes = []
+        for row in done:
+            if not sizes or row["delta_s"] > 5:
+                sizes.append(0)
+            sizes[-1] += 1
+        assert [n for n in sizes if n > 1 for _ in range(2)] == counts, (counts, sizes)
+    start, cursor, costs = 0, 0, []
+    for n in sizes:
+        cursor += n
+        end = done[cursor - 1]["t_done"]
+        costs.append((end - start) * 1000 / n)
+        start = end
+    return sizes, costs
+
+
+async def exercise(proc, monitor, port, bodies):
+    start = clock()
+    url = f"http://127.0.0.1:{port}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as client:
+        while clock() - start < 495:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited {proc.returncode}")
+            try:
+                async with client.get(url + "/v1/models", timeout=3) as r:
+                    if r.status == 200 and (await r.json())["data"]:
+                        break
+            except (aiohttp.ClientError, TimeoutError):
+                pass
+            await asyncio.sleep(1)
+        else:
+            raise TimeoutError("server startup timeout")
+        ready = clock() - start
+        cpu = sorted(os.sched_getaffinity(proc.pid))
+        assert cpu == [0] == sorted(os.sched_getaffinity(0))
+        print("READY", ready, "SERVER_CLIENT_CPU", cpu, [0])
+        async def send(i, body):
+            t = clock()
+            async with client.post(url + "/v1/images/generations", json=body) as r:
+                if r.status != 200:
+                    raise RuntimeError((r.status, (await r.text())[:1500]))
+                response = await r.json(content_type=None)
+            data = response["data"]
+            assert len(data) == 1
+            encoded = data[0]["b64_json"]
+            with Image.open(io.BytesIO(base64.b64decode(encoded[:128]))) as im:
+                assert im.size == (4096, 4096) and im.format == "PNG"
+            if i in (0, 2):
+                saved.append(encoded)
+            now = clock()
+            return dict(request=i, latency_s=now - t, t_done=now - t0)
+
+        monitor.phase = "warmup"
+        saved, t0 = [], clock()
+        print("WARMUP", await send(0, bodies[0]))
+        SOLO.write_bytes(base64.b64decode(saved.pop(), validate=True))
+        solo = compare(SOLO, SOLO_REF)
+        print("SOLO", str(SOLO_REF), json.dumps(solo), flush=True)
+        (OUT / "solo.json").write_text(json.dumps(solo))
+        check_solo(solo)
+        offset = LOG.stat().st_size
+        todo, done = iter(enumerate(bodies, 1)), []
+        async def worker():
+            for i, body in todo:
+                row = await send(i, body)
+                row["delta_s"] = row["t_done"] - (done[-1]["t_done"] if done else 0)
+                done.append(row)
+                print("DONE", json.dumps(row))
+
+        monitor.phase = "formal"
+        t0 = clock()
+        await asyncio.gather(*(worker() for _ in range(5)))
+        wall = clock() - t0
+        monitor.phase = "post"
+        PNG.write_bytes(base64.b64decode(saved.pop(), validate=True))
+        sizes, costs = groups(offset, done)
+        lat = [row["latency_s"] for row in done]
+        print("GROUPS", sizes, "MS_PER_IMG", costs, "FORMAL_S", wall)
+        return dict(solo=solo, startup_s=ready, formal_seconds=wall, avg_ms_per_img=wall * 1000 / 15,
+                    p50_s=statistics.median(lat), p90_s=float(np.percentile(lat, 90)), max_s=max(lat),
+                    grouping=sizes, group_ms_per_img=costs, completion=done,
+                    server_cpu=cpu, client_cpu=sorted(os.sched_getaffinity(0)))
+
+
+def stop(proc, monitor):
+    monitor.stop_event.set()
+    monitor.join(12)
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=35)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+    _, live = psutil.wait_procs(list(monitor.children_seen), timeout=5)
+    for p in live:
+        if p.is_running():
+            p.terminate()
+    _, live = psutil.wait_procs(live, timeout=6)
+    left = [p.pid for p in live if p.is_running() and p.status() != psutil.STATUS_ZOMBIE]
+    print("STOP", proc.returncode, "LEFTOVER", left, "PEAKS", json.dumps(monitor.peaks))
+    return left
+
+
+def check_solo(solo):
+    psnr, macro = float(solo["psnr_db"]), float(solo["macro64_psnr_db"])
+    assert psnr >= 30 and macro >= 32, ("solo 4K quality gate", solo)
+    if os.getenv("H3_ASCENDC_GATE", "1") == "1":
+        assert psnr >= 38 and macro >= 35, ("GateNorm 1-ULP solo quality gate", solo)
+
+
+def hits():
+    text = LOG.read_text(errors="replace")
+    return {name: text.count(pattern) for name, pattern in (
+        ("gate_norm", "ascendc gate_norm active"),
+        ("qkv_pack", "ascendc qkv_pack active"),
+        ("unpack", "ascendc unpack active"),
+        ("chunks8", "async TP2 all_reduce chunks=8"),
+        ("gate_overlap8", "gate_overlap out_proj chunks=8"),
+        ("wave_qkv_pack", "DiT wave_qkv_pack"))}
+
+
+def main():
+    assert os.sched_getaffinity(0) == {0} and "TASK_QUEUE_ENABLE" not in os.environ
+    bodies, pads = payloads()
+    assert REF.is_file() and SOLO_REF.is_file()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with LOG.open("w") as log:
+        proc = subprocess.Popen(["taskset", "-c", "0", "bash", str(ROOT / "start.sh"),
+                                 "--host", "127.0.0.1", "--port", str(port), "--model-dir", str(MODEL)],
+                                cwd=OUT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        monitor = Monitor(proc.pid)
+        monitor.start()
+        print("START", proc.pid, port)
+        try:
+            result = asyncio.run(exercise(proc, monitor, port, bodies))
+        except BaseException:
+            print(LOG.read_text(errors="replace")[-4500:])
+            raise
+        finally:
+            left = stop(proc, monitor)
+    if monitor.error:
+        raise RuntimeError(monitor.error)
+    result.update(peaks=monitor.peaks, leftover=left, server_rc=proc.returncode, hits=hits(), wave_002=compare(PNG, REF),
+                  tokenizer_padded=pads, official_sim_15img_avg_ms=result["avg_ms_per_img"])
+    RESULT.write_text(json.dumps(result, indent=2))
+    print("RESULT_JSON:" + json.dumps(result))
+
+
+def verify():
+    r = json.loads(RESULT.read_text())
+    assert r["server_cpu"] == r["client_cpu"] == [0] and not r["leftover"]
+    assert sorted(x["request"] for x in r["completion"]) == list(range(1, 16))
+    assert sum(r["grouping"]) == 15 and max(r["grouping"]) <= 3
+    assert r["official_sim_15img_avg_ms"] == r["formal_seconds"] * 1000 / 15 > 0
+    assert PNG.is_file() and r["solo"]["cos"] > 0
+    assert all(r["peaks"][p]["die1_mib"] > 0 for p in ("startup", "warmup", "formal"))
+    text = LOG.read_text(errors="replace")
+    assert "--max-num-seqs 3 --request-batch-max-wait-ms 250" in text
+    assert "gate_pad warmup rows=49584" in text and "shared encoder batch=" not in text
+    check_solo(r["solo"])
+    assert r["hits"] == hits() and all(r["hits"].values()), r["hits"]
+    print("VERIFY PASS", r["grouping"])
+
+
+if __name__ == "__main__":
+    if "--verify" in sys.argv:
+        verify()
+    elif "--inputs" in sys.argv:
+        assert REF.is_file() and SOLO_REF.is_file()
+        payloads()
+    else:
+        main()
