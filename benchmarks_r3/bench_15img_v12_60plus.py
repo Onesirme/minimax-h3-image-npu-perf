@@ -22,7 +22,7 @@ import psutil
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r22"))
+OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r22b"))
 MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
 REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
 SOLO_REF = OUT.parent / "v11_final_eval/v11_zh4k-001.png"
@@ -119,7 +119,10 @@ def compare(image, reference):
     psnr, cos = scores(a, b)
     macro = [x.reshape(64, 64, 64, 64, 3).mean(axis=(1, 3), dtype=np.float64) for x in (a, b)]
     mpsnr, mcos = scores(*macro)
-    return dict(psnr_db=psnr, cos=cos, macro64_psnr_db=mpsnr, macro64_cos=mcos)
+    grid = [x.reshape(128, 32, 128, 32, 3).mean(axis=(1, 3), dtype=np.float64) for x in (a, b)]
+    return dict(psnr_db=psnr, cos=cos, macro64_psnr_db=mpsnr, macro64_cos=mcos,
+                macro128_cos=scores(*grid)[1],
+                macro128_corr=float(np.corrcoef(grid[0].ravel(), grid[1].ravel())[0, 1]))
 
 
 def groups(offset, done):
@@ -192,6 +195,17 @@ async def exercise(proc, monitor, port, bodies):
         check_solo(solo)
         if "--solo-only" in sys.argv:
             return dict(startup_s=ready, solo=solo)
+        if "--check-wave-only" in sys.argv:
+            assert os.environ["H3_CHECK_TEXT"] == "1"
+            monitor.phase = "check"
+            t0 = clock()
+            await asyncio.gather(*(send(i, body) for i, body in enumerate(bodies[:3], 1)))
+            elapsed = clock() - t0
+            text = LOG.read_text(errors="replace")
+            diffs = [float(d) for d in re.findall(r"text max_abs_diff ([^\s]+)", text)]
+            print("CHECK_WAVE", elapsed, "TEXT_DIFFS", diffs)
+            assert text.count("paired DiT: requests=3") == 2 and len(diffs) == 6 and all(d == 0 for d in diffs), diffs
+            return dict(startup_s=ready, solo=solo, check_wave_s=elapsed, text_max_abs_diff=max(diffs))
         offset = LOG.stat().st_size
         todo, done = iter(enumerate(bodies, 1)), []
         async def worker():
@@ -276,6 +290,7 @@ def main():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    os.environ.pop("HCCL_OP_EXPANSION_MODE", None)
     with LOG.open("w") as log:
         proc = subprocess.Popen(["taskset", "-c", "0", "bash", str(ROOT / "start.sh"),
                                  "--host", "127.0.0.1", "--port", str(port), "--model-dir", str(MODEL)],
@@ -292,13 +307,15 @@ def main():
             left = stop(proc, monitor)
     if monitor.error:
         raise RuntimeError(monitor.error)
-    if "--solo-only" in sys.argv:
+    if "--solo-only" in sys.argv or "--check-wave-only" in sys.argv:
         assert not left
         result.update(peaks=monitor.peaks, leftover=left, hits=hits(), solo_psnr=float(result["solo"]["psnr_db"]))
         print("RESULT_JSON:" + json.dumps(result))
         return
     result.update(peaks=monitor.peaks, leftover=left, server_rc=proc.returncode, hits=hits(), wave_002=compare(PNG, REF),
                   tokenizer_padded=pads, official_sim_15img_avg_ms=result["avg_ms_per_img"])
+    result["fused_png_base64_ms"] = [float(ms) for ms in re.findall(
+        r"fused_png_base64_ms=([0-9.]+)", LOG.read_text(errors="replace"))]
     RESULT.write_text(json.dumps(result, indent=2))
     print("RESULT_JSON:" + json.dumps(result))
 

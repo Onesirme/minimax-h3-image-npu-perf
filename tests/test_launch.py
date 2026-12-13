@@ -74,7 +74,7 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(os.environ["H3_WAVE"], "3" if devices >= 2 else "1")
                     self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
                     self.assertEqual(os.environ["H3_CMO_PREFETCH"], "0")
-                    self.assertEqual(os.getenv("HCCL_OP_EXPANSION_MODE"), "HOST" if devices >= 2 else None)
+                    self.assertNotIn("HCCL_OP_EXPANSION_MODE", os.environ)
                     for flag in ("H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P"):
                         self.assertEqual(os.environ[flag], "1" if devices >= 2 else "0")
                     self.assertEqual(os.environ["H3_WAVE_WAIT_MS"], "250")

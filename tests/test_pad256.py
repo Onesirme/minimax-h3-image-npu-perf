@@ -48,10 +48,12 @@ class Pad256(unittest.TestCase):
         with (patch.object(pad256, "enabled", return_value=True),
                 patch.object(torch, "mm", return_value=torch.ones(256, 3)) as mm):
             self.assertEqual(layer.forward(r), "native")
+            full = y._h3_fc1_padded
             out, bias = layer.forward(y)
             self.assertEqual(tuple(out.shape), (7, 3))
             self.assertIsNone(bias)
-            self.assertIs(mm.call_args.args[0], y._h3_fc1_padded)
+            self.assertIs(mm.call_args.args[0], full)
+            self.assertFalse(hasattr(y, "_h3_fc1_padded"))
             self.assertEqual(mm.call_args.args[0].data_ptr(), y.data_ptr())
 
     def test_shared_pack_tail(self):

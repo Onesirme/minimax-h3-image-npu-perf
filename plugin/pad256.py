@@ -63,7 +63,11 @@ def wrap_fc1(layer):
             print(f"[H3] pad256 active fc1 rows={len(x)} padded={len(padded)} "
                   f"zero_copy={x.data_ptr() == padded.data_ptr()}", flush=True)
             _seen.add("fc1")
-        y = torch.mm(padded, layer.weight.t())[:len(x)]
+        try:
+            y = torch.mm(padded, layer.weight.t())[:len(x)]
+        finally:
+            del x._h3_fc1_padded
+            del padded
         return (y, None) if layer.return_bias else y
 
     layer.forward = forward
