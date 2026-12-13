@@ -54,6 +54,8 @@ def documents(branches, device):
 
 def text_pair(pipeline, parsed, image):
     """One host->device copy per layer; attention remains causal per batch row."""
+    from text_fusion import install_text_fusion
+    install_text_fusion(pipeline)
     encoder = pipeline.text_encoder
     if (os.getenv("H3_PAIR_TEXT", "1") == "0" or getattr(pipeline, "_h3_pair_text_disabled", False)
             or pipeline.text_encoder_tp_size != 2
@@ -197,6 +199,8 @@ def register_pair():
 
     @wraps(original_encode)
     def encode_text(self, *args, **kwargs):
+        from text_fusion import install_text_fusion
+        install_text_fusion(self)
         mem_probe(self._dit_rank, "before_text_encode")
         result = original_encode(self, *args, **kwargs)
         mem_probe(self._dit_rank, "text_encode")

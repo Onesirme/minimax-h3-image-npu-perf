@@ -180,6 +180,40 @@ def install_vae_fusion(vae):
             _install_block(block)
         handle.remove()
         module._h3_fusion_ready = True
+        if os.getenv("H3_VAE_GRAPH", "0") == "1" and not getattr(module, "_h3_vae_graph_wrapped", False):
+            orig_dec = module.forward
+            g_state = {"calls": 0, "graph": None, "in": None, "out": None}
+
+            @wraps(orig_dec)
+            def graphed_dec(*fargs, **fkwargs):
+                if (fkwargs or len(fargs) != 1 or torch.is_grad_enabled()
+                        or not isinstance(fargs[0], torch.Tensor)):
+                    return orig_dec(*fargs, **fkwargs)
+                inp = fargs[0]
+                if inp.shape != (32, 24, 16, 16) or inp.dtype != torch.bfloat16 or inp.device.type != "npu":
+                    return orig_dec(inp)
+                if g_state["graph"] is not None:
+                    g_state["in"].copy_(inp)
+                    g_state["graph"].replay()
+                    return g_state["out"].clone()
+                g_state["calls"] += 1
+                if g_state["calls"] == 1:
+                    # First batch=32 call warms all Triton/NPU kernels eagerly
+                    return orig_dec(inp)
+                # Second batch=32 call (still inside warmup image req 0!) captures NPUGraph
+                static_in = inp.clone()
+                torch.npu.synchronize()
+                g = torch.npu.NPUGraph()
+                with torch.npu.graph(g):
+                    static_out = orig_dec(static_in)
+                g_state["graph"] = g
+                g_state["in"] = static_in
+                g_state["out"] = static_out
+                print("[H3] VAE NPUGraph captured for batch=32 (24 blocks)", flush=True)
+                return static_out.clone()
+
+            module.forward = graphed_dec
+            module._h3_vae_graph_wrapped = True
         mode = "full batch" if _batches() == _FULL_BATCHES else "split8 QKV/attn out/FF w2"
         print(f"[H3] VAE fusion installed: {len(blocks)} blocks, {len(weights)} NZ linears, {mode}", flush=True)
 

@@ -24,9 +24,9 @@ def p2p_chunks(rows, is_fc2=False):
         return int(os.getenv("H3_P2P_CHUNKS_B1", "2"))
     if rows <= 35000:
         key = "H3_P2P_CHUNKS_B2_FC2" if is_fc2 else "H3_P2P_CHUNKS_B2_OUT"
-        return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "3")))
+        return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "4")))
     key = "H3_P2P_CHUNKS_B3_FC2" if is_fc2 else "H3_P2P_CHUNKS_B3_OUT"
-    return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "6")))
+    return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
 
 
 def project_chunks(x, weight, reduce_async, chunks):
@@ -154,7 +154,7 @@ def _get_p2p_scratch(scratch, r):
     return pair[0][:n], pair[1][:n]
 
 
-def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None):
+def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None):
     from gate_pad import p2p_gate_into
 
     r, g, w, shift, scale, idx, eps = args
@@ -170,13 +170,22 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None):
         for start in range(0, n, size):
             sl = slice(start, min(start + size, n))
             torch.mm(x[sl], weight.t(), out=loc[sl])
-            works = p2p_swap(loc[sl], peer_buf[sl])
+            if comm is not None:
+                ev = torch.npu.Event()
+                ev.record(main)
+                with torch.npu.stream(comm):
+                    comm.wait_event(ev)
+                    works = p2p_swap(loc[sl], peer_buf[sl])
+            else:
+                works = p2p_swap(loc[sl], peer_buf[sl])
             with torch.npu.stream(side):
                 for wk in works:
                     wk.wait()
                 p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
     except BaseException:
         side.synchronize()
+        if comm is not None:
+            comm.synchronize()
         raise
     finally:
         main.wait_stream(side)
@@ -196,6 +205,7 @@ def enable_overlap(pipeline, chunks):
     gated = gate_enabled() and chunks >= 2
     use_p2p = gated and p2p_enabled()
     peer_rank = dist.get_global_rank(group, 1 - dist.get_rank(group)) if use_p2p else -1
+    comm_stream = torch.npu.Stream() if use_p2p else None
     p2p_scratch = {}
     seen = set()
     logged_chunks = set()
@@ -237,7 +247,7 @@ def enable_overlap(pipeline, chunks):
                             mem_probe(pipeline._dit_rank, "after_empty_cache")
                     if use_p2p:
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
-                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch)
+                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch, comm=comm_stream)
                         if (name, p_ch, "p2p") not in seen:
                             print(f"[H3] p2p_gate_overlap {name} chunks={p_ch} rows={len(x)}", flush=True)
                             seen.add((name, p_ch, "p2p"))
