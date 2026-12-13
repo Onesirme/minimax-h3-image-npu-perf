@@ -34,7 +34,17 @@ class DispatchTest(unittest.TestCase):
             t.stride.side_effect = (32256, 1).__getitem__
         return ts
 
+    def test_defaults(self):
+        for op in ("GATE", "UNPACK", "PACK"):
+            os.environ.pop("H3_ASCENDC_" + op, None)
+        self.assertFalse(rt.run("gate", ()))
+        self.assertFalse(rt.run("unpack", ()))
+        os.environ["H3_ASCENDC_PACK"] = "0"
+        self.assertFalse(rt.run("pack", ()))
+        self.current.assert_not_called()
+
     def test_disabled(self):
+        os.environ["H3_ASCENDC_GATE"] = "1"
         os.environ["H3_ASCENDC"] = "0"
         self.assertFalse(rt.run("gate", ()))
         self.current.assert_not_called()
@@ -45,6 +55,7 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(os.environ["H3_ASCENDC"], "0")
 
     def test_gate_side_stream_and_index_widths(self):
+        os.environ["H3_ASCENDC_GATE"] = "1"
         ts = self.tensors(9)
         for j in (1, 4, 5):
             ts[j].is_contiguous.return_value = False
@@ -64,6 +75,7 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(self.lib.pack.call_args.args[1].value, ptr)
 
     def test_ineligible_inputs(self):
+        os.environ["H3_ASCENDC_GATE"] = "1"
         ts = self.tensors(9)
         self.assertFalse(rt.run("gate", ts))
         ts[6].dtype = torch.int64

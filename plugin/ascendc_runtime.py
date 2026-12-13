@@ -64,6 +64,8 @@ def load(build=False):
 
 
 def run(name, tensors, *params):
+    if os.getenv("H3_ASCENDC_" + name.upper(), "1" if name == "pack" else "0") != "1":
+        return False
     lib = load()
     if lib is None:
         return False

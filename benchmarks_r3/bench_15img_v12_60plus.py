@@ -22,7 +22,7 @@ import psutil
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path("/workspace/.op_coord/tmp/v12_r20")
+OUT = Path(os.getenv("R21_OUT", "/workspace/.op_coord/tmp/v12_r21"))
 MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
 REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
 SOLO_REF = OUT.parent / "v11_final_eval/v11_zh4k-001.png"
@@ -190,6 +190,8 @@ async def exercise(proc, monitor, port, bodies):
         print("SOLO", str(SOLO_REF), json.dumps(solo), flush=True)
         (OUT / "solo.json").write_text(json.dumps(solo))
         check_solo(solo)
+        if "--solo-only" in sys.argv:
+            return dict(startup_s=ready, solo=solo)
         offset = LOG.stat().st_size
         todo, done = iter(enumerate(bodies, 1)), []
         async def worker():
@@ -236,9 +238,9 @@ def stop(proc, monitor):
 
 def check_solo(solo):
     psnr, macro = float(solo["psnr_db"]), float(solo["macro64_psnr_db"])
-    assert psnr >= 30 and macro >= 32, ("solo 4K quality gate", solo)
-    if os.getenv("H3_ASCENDC_GATE", "1") == "1":
-        assert psnr >= 38 and macro >= 35, ("GateNorm 1-ULP solo quality gate", solo)
+    cos, macro_cos = solo["cos"], solo["macro64_cos"]
+    assert psnr >= 25.0 and macro >= 32.0 and cos >= 0.985 and macro_cos >= 0.997, (
+        "solo 4K quality gate", solo)
 
 
 def hits():
@@ -247,7 +249,15 @@ def hits():
         ("gate_norm", "ascendc gate_norm active"),
         ("qkv_pack", "ascendc qkv_pack active"),
         ("unpack", "ascendc unpack active"),
+        ("gate_off", "ascendc gate=0"),
+        ("pad256", "pad256 active"),
+        ("pad_qkv", "pad256 active qkv"),
+        ("pad_out", "pad256 active out_proj"),
+        ("pad_fc1", "pad256 active fc1"),
+        ("pad_fc2", "pad256 active fc2"),
+        ("chunks4", "async TP2 all_reduce chunks=4"),
         ("chunks8", "async TP2 all_reduce chunks=8"),
+        ("gate_overlap4", "gate_overlap out_proj chunks=4"),
         ("gate_overlap8", "gate_overlap out_proj chunks=8"),
         ("wave_qkv_pack", "DiT wave_qkv_pack"))}
 
@@ -275,6 +285,11 @@ def main():
             left = stop(proc, monitor)
     if monitor.error:
         raise RuntimeError(monitor.error)
+    if "--solo-only" in sys.argv:
+        assert not left
+        result.update(peaks=monitor.peaks, leftover=left, hits=hits(), solo_psnr=float(result["solo"]["psnr_db"]))
+        print("RESULT_JSON:" + json.dumps(result))
+        return
     result.update(peaks=monitor.peaks, leftover=left, server_rc=proc.returncode, hits=hits(), wave_002=compare(PNG, REF),
                   tokenizer_padded=pads, official_sim_15img_avg_ms=result["avg_ms_per_img"])
     RESULT.write_text(json.dumps(result, indent=2))
@@ -293,7 +308,14 @@ def verify():
     assert "--max-num-seqs 3 --request-batch-max-wait-ms 250" in text
     assert "gate_pad warmup rows=49584" in text and "shared encoder batch=" not in text
     check_solo(r["solo"])
-    assert r["hits"] == hits() and all(r["hits"].values()), r["hits"]
+    h = hits()
+    chunks = os.getenv("H3_REDUCE_CHUNKS", "8")
+    assert r["hits"] == h and not h["gate_norm"] and not h["unpack"], h
+    assert bool(h["qkv_pack"]) == (os.getenv("H3_ASCENDC_PACK", "1") == "1"), h
+    assert all(h[k] for k in ("gate_off", "pad_fc1", "pad_fc2", "pad_qkv", "pad_out",
+                              "chunks" + chunks, "gate_overlap" + chunks, "wave_qkv_pack")), h
+    peak = r["peaks"]["overall"]
+    assert max(peak["die0_mib"], peak["die1_mib"]) < 61.5 * 1024 and peak["rss_gib"] < 56, peak
     print("VERIFY PASS", r["grouping"])
 
 

@@ -79,6 +79,9 @@ def ensure_layout(self):
             torch.npu.empty_cache()
         count = 0
         for block in self.transformer.blocks:
+            if os.getenv("H3_PAD_256") == "1":
+                from pad256 import wrap_fc1
+                wrap_fc1(block.mlp.fc1)
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
                 w = layer.weight
                 if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2

@@ -163,6 +163,17 @@ class Launcher(unittest.TestCase):
                 self.assertIn(f"--max-num-seqs 3 --request-batch-max-wait-ms {wait}", log.call_args.args[0])
                 self.assertEqual(os.environ["H3_PAIR_TEXT"], "1")
 
+    def test_pad_and_ascendc_defaults(self):
+        for env, expected in (({}, "1010"), ({"H3_NZ": "0"}, "0010"),
+                              ({"H3_ASCENDC": "0"}, "1000"), ({"H3_DEVICES": "1"}, "0000"),
+                              ({"H3_ASCENDC_GATE": "1", "H3_ASCENDC_UNPACK": "1",
+                                "H3_ASCENDC_PACK": "0", "H3_PAD_256": "0"}, "0101")):
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print"), (
+                    patch.object(sys, "argv", ["launch.py", "--dry-run"])):
+                launch.main()
+                names = ("PAD_256", "ASCENDC_GATE", "ASCENDC_PACK", "ASCENDC_UNPACK")
+                self.assertEqual("".join(os.environ["H3_" + k] for k in names), expected)
+
     def test_chunk_choices(self):
         for count in (1, 2, 3, 4, 6, 8):
             with patch.dict(os.environ, {"H3_REDUCE_CHUNKS": str(count)}, clear=True), (

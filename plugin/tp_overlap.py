@@ -7,20 +7,27 @@ import os
 import torch
 import torch.distributed as dist
 
+import pad256
+
 
 def project_chunks(x, weight, reduce_async, chunks):
     # Keep the output alive until HCCL finishes all disjoint row ranges.
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
-    out = x.new_empty((len(x), weight.shape[0]))
+    pad = pad256.enabled(x)
+    out = x.new_empty((pad256.aligned(len(x)) if pad else len(x), weight.shape[0]))
     pending = []
     try:
         for rows, local in zip(x.split(size), out.split(size)):
-            torch.mm(rows, weight.t(), out=local)
+            if pad and len(rows) % 256:
+                pad256.mm_tail(rows, weight, local, "out_proj" if x.shape[1] == 3584 else "fc2")
+                local = local[:len(rows)]
+            else:
+                torch.mm(rows, weight.t(), out=local)
             pending.append(reduce_async(local))
     finally:
         for work in pending:
             work.wait()
-    return out
+    return out[:len(x)] if pad else out
 
 
 consumer = ContextVar("h3_gate_consumer", default=None)
@@ -54,14 +61,21 @@ def project_gated(x, weight, reduce_async, chunks, args, side):
 
     r, g, w, shift, scale, idx, eps = args
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
-    buf, o, y = (torch.empty_like(r) for _ in range(3))
+    pad = pad256.enabled(x)
+    to_fc1 = x.shape[1] == 3584
+    buf = r.new_empty((pad256.aligned(len(r)), r.shape[1])) if pad else torch.empty_like(r)
+    o = torch.empty_like(r)
+    y = pad256.gate_output(r) if pad and to_fc1 else torch.empty_like(r)
     main = torch.npu.current_stream()
     pending = []
     side.wait_stream(main)
     try:
         for start in range(0, len(x), size):
-            sl = slice(start, start + size)
-            torch.mm(x[sl], weight.t(), out=buf[sl])
+            sl = slice(start, min(start + size, len(x)))
+            if pad and sl.stop == len(x):
+                pad256.mm_tail(x[sl], weight, buf[start:], "out_proj" if to_fc1 else "fc2")
+            else:
+                torch.mm(x[sl], weight.t(), out=buf[sl])
             pending.append(reduce_async(buf[sl]))
             with torch.npu.stream(side):
                 pending[-1].wait()
