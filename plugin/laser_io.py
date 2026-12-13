@@ -1,3 +1,4 @@
+import os
 """H3 Laser Attention I/O on A3. Keep the original dense MindIE-SD op."""
 
 import torch
@@ -61,8 +62,9 @@ def laser_prepacked(qh, kh, vh, total, used, scale, block=64):
     from mindiesd.layers import _custom_ops as ops
 
     padding = (-used) % 256 or 2**31 - 1
+    hp = os.getenv("H3_LASER_HP", "0") == "1"
     _, out = ops.laser_attention(
-        qh, kh, vh, None, None, None, scale * 65536, qh.shape[1], "BNSD", 1.0, padding, 1, True
+        qh, kh, vh, None, None, None, scale * 65536, qh.shape[1], "BNSD", 1.0, padding, 1, hp
     )
     if out.dtype != torch.bfloat16 or not out.is_contiguous():
         from mindiesd.layers.flash_attn.ascend_laser_attention import AscendLaserAttention

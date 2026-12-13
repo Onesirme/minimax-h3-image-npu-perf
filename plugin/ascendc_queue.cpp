@@ -39,9 +39,10 @@ static PyObject* queued_pack(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "iOiiiiif", &cores, &ts, &start, &count, &total, &used, &pad, &eps))
         return nullptr;
     const Args<7> a(ts);
+    const auto p = a.ptr;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    OpCommand::RunOpApi("H3QkvPack", [=]() -> int {
-        pack(cores, stream, a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+    OpCommand::RunOpApi("H3QkvPack", [cores, stream, p, start, count, total, used, pad, eps]() -> int {
+        pack(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6],
              start, count, total, used, pad, eps);
         return 0;
     });
@@ -55,9 +56,10 @@ static PyObject* queued_gate(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "iOiifiii", &cores, &ts, &rows, &step, &eps, &gs, &hs, &ss))
         return nullptr;
     const Args<9> a(ts);
+    const auto p = a.ptr;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    OpCommand::RunOpApi("H3GateNorm", [=]() -> int {
-        gate(cores, stream, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
+    OpCommand::RunOpApi("H3GateNorm", [cores, stream, p, rows, step, eps, gs, hs, ss]() -> int {
+        gate(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
              rows, step, eps, gs, hs, ss);
         return 0;
     });
@@ -69,9 +71,10 @@ static PyObject* queued_unpack(PyObject*, PyObject* args) {
     PyObject* ts;
     if (!PyArg_ParseTuple(args, "iOii", &cores, &ts, &total, &pad)) return nullptr;
     const Args<2> a(ts);
+    const auto p = a.ptr;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    OpCommand::RunOpApi("H3LaserUnpack", [=]() -> int {
-        unpack(cores, stream, a[0], a[1], total, pad);
+    OpCommand::RunOpApi("H3LaserUnpack", [cores, stream, p, total, pad]() -> int {
+        unpack(cores, stream, p[0], p[1], total, pad);
         return 0;
     });
     Py_RETURN_NONE;

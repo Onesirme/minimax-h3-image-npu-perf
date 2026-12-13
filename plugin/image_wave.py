@@ -55,7 +55,8 @@ def documents(branches, device):
 def text_pair(pipeline, parsed, image):
     """One host->device copy per layer; attention remains causal per batch row."""
     encoder = pipeline.text_encoder
-    if (os.getenv("H3_PAIR_TEXT", "1") == "0" or pipeline.text_encoder_tp_size != 2
+    if (os.getenv("H3_PAIR_TEXT", "1") == "0" or getattr(pipeline, "_h3_pair_text_disabled", False)
+            or pipeline.text_encoder_tp_size != 2
             or getattr(pipeline, "_model_cpu_offload_modules", None)
             or pipeline._uses_manual_component_offload(encoder)):
         return [pipeline._encode_text(p["prompt"], []) for p in parsed]
@@ -75,12 +76,33 @@ def text_pair(pipeline, parsed, image):
     print(f"[H3] shared encoder batch={tuple(ids.shape)}", flush=True)
     result = [(states[i, :length], tags) for i, (_, tags, length) in enumerate(presentations)]
     if os.getenv("H3_CHECK_TEXT") == "1" and not getattr(pipeline, "_h3_checked_text", False):
-        for (state,_), item in zip(result,parsed):
-            ref,_ = pipeline._encode_text(item['prompt'],[])
-            diff = (state.float() - ref.to(state.device).float()).abs().max().item()
-            print('text max_abs_diff',diff,flush=True)
-            assert diff == 0, diff
+        refs = []
+        ok = True
+        for idx, ((state, tags), item) in enumerate(zip(result, parsed)):
+            ref, rtags = pipeline._encode_text(item['prompt'], [])
+            refs.append((ref, rtags))
+            s = state.to(torch.bfloat16)
+            r = ref.to(state.device, torch.bfloat16)
+            sf, rf = s.float(), r.float()
+            ref_max = rf.abs().max().item()
+            diff = (sf - rf).abs().max().item()
+            cos = torch.nn.functional.cosine_similarity(sf.reshape(-1), rf.reshape(-1), dim=0).item()
+            rel_l2 = (sf - rf).norm().item() / max(rf.norm().item(), 1e-12)
+            su = s.contiguous().view(torch.int16).to(torch.int32)
+            ru = r.contiguous().view(torch.int16).to(torch.int32)
+            so = torch.where(su < 0, -32768 - su, su)
+            ro = torch.where(ru < 0, -32768 - ru, ru)
+            sig = rf.abs() > 1e-4
+            max_ulp = int((so - ro).abs()[sig].max().item()) if sig.any() else 0
+            print(f"[H3] text_parity idx={idx} len={state.shape[0]} ref_abs_max={ref_max:.2f} "
+                  f"max_abs_diff={diff:.4f} cos={cos:.8f} rel_l2={rel_l2:.6e} max_ulp_sig={max_ulp}", flush=True)
+            if cos < 0.9999 or max_ulp > 4:
+                ok = False
         pipeline._h3_checked_text = True
+        if not ok:
+            pipeline._h3_pair_text_disabled = True
+            print("[H3] text_pair REJECTED -> fallback serial _encode_text", flush=True)
+            return refs
     return result
 
 

@@ -38,11 +38,28 @@ def gate_enabled():
             and int(os.getenv("H3_REDUCE_CHUNKS", "12")) >= 2)
 
 
+_probe_counts = {}
+
+
 def mem_probe(rank, stage):
+    n = _probe_counts.get(stage, 0)
+    if n >= 2:
+        return
+    _probe_counts[stage] = n + 1
     allocated = torch.npu.memory_allocated()
     reserved = torch.npu.memory_reserved()
     print(f"[H3] mem_probe rank={rank} stage={stage} alloc={allocated/2**20:.0f}MiB "
           f"res={reserved/2**20:.0f}MiB", flush=True)
+
+
+def maybe_trim_reserved(rank, stage, limit_gib=52.0):
+    res = torch.npu.memory_reserved()
+    if res > int(limit_gib * (1 << 30)):
+        alloc = torch.npu.memory_allocated()
+        torch.npu.empty_cache()
+        after = torch.npu.memory_reserved()
+        print(f"[H3] trim_reserved rank={rank} stage={stage} alloc={alloc/2**20:.0f}MiB "
+              f"res={res/2**20:.0f}->{after/2**20:.0f}MiB", flush=True)
 
 
 def warm_wave3_gate(args, chunks):
