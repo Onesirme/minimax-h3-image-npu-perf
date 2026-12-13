@@ -153,6 +153,10 @@ TP2 默认设置 `H3_VAE_SPLIT_LINEAR=1`。在 `H3_TILE_CHUNK=32`、`H3_TILE_BAT
 
 启用 `H3_ADALN_HOST=1` 后，对两张公开 4K 样图进行 C=1 ABAB 测试，开关两组的 RGB 逐位一致（0 像素差异）。客户端平均耗时从 14.091 秒/图降至 13.820 秒/图（−270.5 ms/图），请求 HBM 峰值增加 2 MiB。
 
+### 图片生成接口的 JSON 序列化
+
+TP2 默认启用 `H3_FAST_JSON=1`，仅处理 `POST /v1/images/generations` 的标准 Base64 图片响应。保留原始图片字节和全部元数据。字段未知、Base64 校验失败或返回文件流时沿用原生路径。设置 `H3_FAST_JSON=0` 可关闭。
+
 ## 验证记录
 
 ### v0.3 开发机自测（并发 1，历史对照）

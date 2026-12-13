@@ -1,0 +1,122 @@
+"""CPU tests for the generation-only serializer, using Omni's actual response models."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+from statistics import median
+import sys
+from time import perf_counter_ns
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+from starlette.responses import Response
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin"))
+import fast_json
+import launch
+from h3_alias import ImageModelAlias
+
+
+class FastJSON(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(os.getenv("OMNI_SOURCE", "/vllm-workspace/vllm-omni"))
+        api = source / "vllm_omni/entrypoints/openai"
+        if not (api / "protocol/images.py").exists():
+            raise unittest.SkipTest("requires pinned Omni source")
+        # Load the exact model definitions without importing the NPU server.
+        utils = SimpleNamespace(**runpy.run_path(str(api / "image_api_utils.py")))
+        with patch.dict(sys.modules, {"vllm_omni.entrypoints.openai.image_api_utils": utils}):
+            models = runpy.run_path(str(api / "protocol/images.py"))
+        cls.model = models["ImageGenerationResponse"]
+        cls.item = models["ImageData"]
+        cls.encode = staticmethod(utils.encode_png_uncompressed)
+
+    def setUp(self):
+        self.image = Image.new("RGB", (19, 13), (11, 22, 33))
+        self.png = bytes(self.encode(self.image))
+        value = base64.b64encode(self.png).decode()
+        self.result = self.model(created=123, data=[self.item(b64_json=value)],
+                                 size="19x13", output_format="png",
+                                 metrics={"stage_durations": {"0": 0.125}, "peak_memory_mb": None})
+
+    def invoke(self, flag="1"):
+        server = SimpleNamespace(ImageGenerationResponse=self.model, ImageData=self.item,
+                                 _build_image_generation_response=lambda: self.result)
+        with patch.dict(os.environ, H3_FAST_JSON=flag), patch.dict(
+                sys.modules, {"vllm_omni.entrypoints.openai.api_server": server}):
+            ImageModelAlias(None)
+            return server._build_image_generation_response()
+
+    def test_equivalent_png_and_metadata(self):
+        self.result.data.append(self.item(b64_json=self.result.data[0].b64_json,
+                                          revised_prompt='line\n"雨"\\\t\u0000'))
+        self.result.metrics["data"] = [{"b64_json": '"}]}'}]
+        response = self.invoke()
+        self.assertIsInstance(response, Response)
+        self.assertEqual(response.media_type, "application/json")
+        self.assertEqual(int(response.headers["content-length"]), len(response.body))
+        actual = json.loads(response.body)
+        self.assertEqual(actual, json.loads(self.result.model_dump_json()))
+        for item in actual["data"]:
+            payload = base64.b64decode(item["b64_json"], validate=True)
+            self.assertEqual(payload, self.png)
+            with Image.open(io.BytesIO(payload)) as decoded:
+                self.assertEqual(decoded.convert("RGB").tobytes(), self.image.tobytes())
+
+    def test_fallback(self):
+        self.assertIs(self.invoke("0"), self.result)
+        for model in (self.result, self.result.data[0]):
+            with patch.dict(model.__dict__, unexpected=True):
+                self.assertIs(self.invoke(), self.result)
+        item = self.result.data[0]
+        item.url = "https://example.invalid/"
+        self.assertIs(self.invoke(), self.result)
+        item.url = None
+        for bad in (None, "", "非abc", 'a"bc', "ab\\c", "ab\nc", "ab c", "a=bc", "ab!c", "QQ="):
+            item.b64_json = bad
+            self.assertIs(self.invoke(), self.result)
+        self.result.data = []
+        self.assertIs(self.invoke(), self.result)
+        self.result = Response(b"file")
+        self.assertIs(self.invoke(), self.result)
+
+    def test_launch(self):
+        for count, flag, expected in [(2, None, "1"), (2, "0", "0"), (1, None, "0"), (4, "1", "0")]:
+            env = {} if flag is None else {"H3_FAST_JSON": flag}
+            with patch.dict(os.environ, env, clear=True), patch("builtins.print"), \
+                    patch.object(sys, "argv", ["launch.py", "--dry-run", "--devices", str(count)]):
+                launch.main()
+                self.assertEqual(os.environ["H3_FAST_JSON"], expected)
+        with patch.dict(os.environ, {"H3_FAST_JSON": "bad"}, clear=True), \
+                patch.object(sys, "argv", ["launch.py", "--dry-run"]), \
+                patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+            launch.main()
+
+    def test_4k_serialization(self):
+        if os.getenv("H3_TEST_4K") != "1":
+            self.skipTest("set H3_TEST_4K=1 for 67 MB serialization")
+        png = self.encode(Image.new("RGB", (4096, 4096), (3, 7, 19)))
+        value = base64.b64encode(png).decode("ascii")
+        self.result.data[0].b64_json = value
+        self.result.size = "4096x4096"
+        native = self.result.model_dump(mode="json")
+        self.assertEqual(json.loads(self.invoke().body), native)
+
+        def timing(fn):
+            samples = []
+            for _ in range(12):
+                start = perf_counter_ns()
+                result = fn()
+                samples.append((perf_counter_ns() - start) / 1e6)
+                del result
+            return median(samples[2:])
+
+        baseline = timing(lambda: json.dumps(native))
+        fast = timing(lambda: fast_json.serialize(self.result, self.model, self.item))
+        print(f"b64_bytes={len(value)} json.dumps_ms={baseline} fast_ms={fast} lt15={fast < 15}")

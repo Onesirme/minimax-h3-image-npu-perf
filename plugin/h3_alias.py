@@ -1,10 +1,16 @@
 """Make the single-model Images API accept the names advertised by /v1/models."""
 import json
+import os
+import sys
 
 
 class ImageModelAlias:
     def __init__(self, app):
         self.app = app
+        if os.getenv("H3_FAST_JSON") == "1":
+            from fast_json import install
+
+            install(sys.modules.get("vllm_omni.entrypoints.openai.api_server"))
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or scope["method"] != "POST"
