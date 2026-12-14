@@ -111,5 +111,7 @@ class DispatchTest(unittest.TestCase):
             args = self.lib.queued_gate_p2p.call_args.args
             self.assertEqual(args[:2], (40, ts))
             self.assertEqual(args[-6:], (rows, step, 1e-6, 32256, 32256, 32256))
+        self.assertTrue(rt.run("gate_p2p", ts, 12544, 2, 1e-6, cores=12))
+        self.assertEqual(self.lib.queued_gate_p2p.call_args.args[0], 12)
         os.environ["H3_ASCENDC_GATE_P2P"] = "0"
         self.assertFalse(rt.run("gate_p2p", ts, 12544, 1, 1e-6))

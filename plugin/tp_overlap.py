@@ -154,12 +154,53 @@ def _get_p2p_scratch(scratch, r):
     return pair[0][:n], pair[1][:n]
 
 
+
+def p2p_slices(n, chunks, is_fc2=False):
+    """Non-uniform 256-aligned chunk slices tailored to mm vs p2p+gate balance."""
+    if os.getenv("H3_P2P_TAPER", "1") != "1" or n <= 20000:
+        size = (n + chunks * 256 - 1) // (chunks * 256) * 256
+        return [slice(start, min(start + size, n)) for start in range(0, n, size)]
+    if n > 35000:
+        # B=3: fc2 is compute-bound (tapered 6), out_proj is balanced (diamond 6)
+        weights = (34, 24, 18, 12, 8, 4) if is_fc2 else (10, 18, 24, 22, 16, 10)
+    else:
+        # B=2: fc2 tapered 5, out_proj uniform 4
+        weights = (38, 26, 18, 12, 6) if is_fc2 else (1, 1, 1, 1)
+    total_w = sum(weights)
+    slices, pos = [], 0
+    for i, wt in enumerate(weights):
+        end = n if i == len(weights) - 1 else min(n, pos + max(256, int(round(n * wt / total_w / 256.0)) * 256))
+        if end > pos:
+            slices.append(slice(pos, end))
+            pos = end
+    if pos < n:
+        slices[-1] = slice(slices[-1].start, n)
+    return slices
+
+
+def p2p_overlap_cores(is_fc2=False):
+    """Dynamic AIV core budget for overlapped chunks (leaves HBM BW for mm+SDMA; tail uses full AIV)."""
+    if os.getenv("H3_P2P_AIV_THROTTLE", "1") != "1":
+        return None
+    try:
+        from ascendc_runtime import aiv_count
+        full = aiv_count()
+    except Exception:
+        return None
+    if full <= 0:
+        return None
+    # 48 AIV (9382): fc2 -> 12, out_proj -> 16; 40 AIV (9362): fc2 -> 10, out_proj -> 14
+    return max(1, (full + 2) // 4) if is_fc2 else max(1, (full + 2) // 3)
+
+
 def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None):
     from gate_pad import p2p_gate_into
 
     r, g, w, shift, scale, idx, eps = args
     n = len(x)
-    size = (n + chunks * 256 - 1) // (chunks * 256) * 256
+    is_fc2 = x.shape[1] != 3584
+    slices = p2p_slices(n, chunks, is_fc2=is_fc2)
+    ov_cores = p2p_overlap_cores(is_fc2=is_fc2) if len(slices) > 1 and n > 20000 else None
     loc, peer_buf = _get_p2p_scratch(scratch, r)
     o = torch.empty_like(r)
     # Only the output of the attention projection feeds FC1.
@@ -167,15 +208,15 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
     evs = None
     if comm is not None:
         evs = scratch.get("evs") if scratch is not None else None
-        if evs is None or len(evs) < chunks:
-            evs = [torch.npu.Event() for _ in range(chunks)]
+        if evs is None or len(evs) < len(slices):
+            evs = [torch.npu.Event() for _ in range(len(slices))]
             if scratch is not None:
                 scratch["evs"] = evs
     main = torch.npu.current_stream()
     side.wait_stream(main)
+    last = len(slices) - 1
     try:
-        for ci, start in enumerate(range(0, n, size)):
-            sl = slice(start, min(start + size, n))
+        for ci, sl in enumerate(slices):
             torch.mm(x[sl], weight.t(), out=loc[sl])
             if comm is not None:
                 ev = evs[ci]
@@ -188,7 +229,11 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
             with torch.npu.stream(side):
                 for wk in works:
                     wk.wait()
-                p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
+                c = None if ci == last else ov_cores
+                if c is None:
+                    p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
+                else:
+                    p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl], cores=c)
     except BaseException:
         side.synchronize()
         if comm is not None:

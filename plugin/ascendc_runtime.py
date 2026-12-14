@@ -90,7 +90,12 @@ def load(build=False):
         return None
 
 
-def run(name, tensors, *params):
+def aiv_count():
+    lib = load()
+    return 0 if lib is None else int(lib.aiv())
+
+
+def run(name, tensors, *params, cores=None):
     if os.getenv("H3_ASCENDC_" + name.upper(), "1" if name in ("pack", "gate_p2p") else "0") != "1":
         return False
     lib = load()
@@ -115,9 +120,10 @@ def run(name, tensors, *params):
         params += tuple(tensors[j].stride(0) for j in strided)
     if name == "pack" and tensors[-1].dtype != torch.float16:
         return False
-    cores = lib.aiv()
-    if cores <= 0:
+    full_cores = lib.aiv()
+    if full_cores <= 0:
         return False
+    cores = full_cores if cores is None else max(1, min(int(cores), full_cores))
     scalars = tuple(v.value if isinstance(v, c_float) else v for v in params)
     getattr(lib, "queued_" + name)(cores, tensors, *scalars)
     if name not in _active:
