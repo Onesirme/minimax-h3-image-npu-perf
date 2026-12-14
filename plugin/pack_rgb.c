@@ -1,9 +1,40 @@
 #include <stdint.h>
 #include <string.h>
 #include <arpa/inet.h>
-#include <zlib.h>
+#include <dlfcn.h>
 
 typedef unsigned char byte;
+typedef uint32_t (*deflate_fn)(uint32_t, const byte *, size_t);
+typedef unsigned long (*z_fn)(unsigned long, const byte *, unsigned);
+static deflate_fn fast_crc, fast_adler;
+static z_fn z_crc, z_adler;
+
+__attribute__((constructor)) static void init_checksums(void) {
+    void *lib = dlopen("libdeflate.so.0", RTLD_LOCAL | RTLD_LAZY);
+    if (lib) {
+        fast_crc = (deflate_fn)dlsym(lib, "libdeflate_crc32");
+        fast_adler = (deflate_fn)dlsym(lib, "libdeflate_adler32");
+        if (fast_crc && fast_adler) return;
+    }
+    lib = dlopen("libz.so.1", RTLD_LOCAL | RTLD_LAZY);
+    if (lib) {
+        z_crc = (z_fn)dlsym(lib, "crc32");
+        z_adler = (z_fn)dlsym(lib, "adler32");
+    }
+}
+
+int png_ready(void) {
+    return (fast_crc && fast_adler) || (z_crc && z_adler);
+}
+
+static uint32_t crc32(uint32_t crc, const byte *p, unsigned n) {
+    return fast_crc ? fast_crc(crc,p,n) : (uint32_t)z_crc(crc,p,n);
+}
+
+static uint32_t adler32(uint32_t ad, const byte *p, unsigned n) {
+    return fast_adler ? fast_adler(ad,p,n) : (uint32_t)z_adler(ad,p,n);
+}
+
 static const char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static void emit(char **out, const byte *p, size_t n) {
     char *q=*out;
@@ -25,8 +56,9 @@ static void put(byte *p, uint32_t v) {
     v=htonl(v);
     memcpy(p,&v,4);
 }
-void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
-    byte buf[65632]="\211PNG\r\n\032\n";
+static inline void write_png(const byte *src, unsigned w, unsigned h, byte *buf, char *out) {
+    memcpy(buf,"\211PNG\r\n\032\n",8);
+    memset(buf+26,0,3);
     size_t row=3UL*w+1, left=row*h, x=0;
     put(buf+8,13); memcpy(buf+12,"IHDR",4);
     put(buf+16,w); put(buf+20,h); buf[24]=8; buf[25]=2;
@@ -49,6 +81,7 @@ void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
         }
         ad=adler32(ad,b+5,n); crc=crc32(crc,b,n+5);
         used+=5+n; left-=n;
+        if (!out) continue;
         size_t aligned=used-used%3;
         emit(&out,buf,aligned);
         used-=aligned; memmove(buf,buf+aligned,used);
@@ -56,5 +89,15 @@ void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
     put(buf+used,ad); put(buf+used+4,crc32(crc,buf+used,4));
     put(buf+used+8,0); memcpy(buf+used+12,"IEND",4);
     put(buf+used+16,crc32(0,buf+used+12,4));
-    emit(&out,buf,used+20);
+    if (out) emit(&out,buf,used+20);
+}
+
+
+void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
+    byte buf[65632];
+    write_png(src,w,h,buf,out);
+}
+
+void pack_png_stored(const byte *src, unsigned w, unsigned h, byte *dst) {
+    write_png(src,w,h,dst,NULL);
 }

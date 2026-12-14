@@ -79,9 +79,10 @@ def ensure_layout(self):
             self._h3_table = install_table(self.transformer)
             torch.npu.empty_cache()
         count = 0
-        fused_fc1 = fused_qkv = 0
+        fused_fc1 = fused_qkv = cat_mm = 0
         use_qkv = (laser_io and dit_rope and os.getenv("H3_CATLASS_QKV_PACK") == "1"
                    and os.getenv("H3_QKV_PACK_FUSE") == "1" and os.getenv("H3_SP_HALF") != "1")
+        use_out_fc2 = os.getenv("H3_CATLASS_OUT_FC2", "0") == "1"
         if use_qkv:
             import catlass_qkv
         for block in self.transformer.blocks:
@@ -92,11 +93,18 @@ def ensure_layout(self):
                 from catlass_fc1 import install
                 fused = install(block.mlp)
                 fused_fc1 += int(fused)
+            cat_out = cat_fc2 = False
+            if use_out_fc2:
+                from catlass_fc1 import install_mm
+                cat_out = install_mm(block.attn.out_proj)
+                cat_fc2 = install_mm(block.mlp.fc2)
+                cat_mm += int(cat_out) + int(cat_fc2)
             if not fused and os.getenv("H3_PAD_256") == "1":
                 from pad256 import wrap_fc1
                 wrap_fc1(block.mlp.fc1)
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
-                if (fused and layer is block.mlp.fc1) or (packed_qkv and layer is block.attn.qkv_proj):
+                if ((fused and layer is block.mlp.fc1) or (packed_qkv and layer is block.attn.qkv_proj)
+                        or (cat_out and layer is block.attn.out_proj) or (cat_fc2 and layer is block.mlp.fc2)):
                     continue
                 w = layer.weight
                 if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
@@ -117,7 +125,7 @@ def ensure_layout(self):
                                    self.device)
         self._h3_nz_ready = True
         print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights "
-              f"(CATLASS FC1+SwiGLU={fused_fc1}, CATLASS QKV+Pack={fused_qkv})", flush=True)
+              f"(CATLASS FC1+SwiGLU={fused_fc1}, CATLASS QKV+Pack={fused_qkv}, CATLASS Out/FC2={cat_mm})", flush=True)
 
 
 def prepare_dit_layout(pipeline):

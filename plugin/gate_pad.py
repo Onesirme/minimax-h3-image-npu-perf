@@ -82,7 +82,14 @@ def _gate_p2p(R, G, B, P, W, H, S, I, O, Y, rs, gs, bs, ps, hs, ss, is_, EPS: tl
     tl.store(Y + row * 5376 + lane, y)
 
 
-def p2p_gate_into(r, g, b, p, w, h, s, i, eps, o, y):
+def p2p_gate_into(r, g, b, p, w, h, s, i, eps, o, y, cores=None):
+    from ctypes import c_float
+    from ascendc_runtime import run
+    if (r.ndim == 2 and len(r) > 0 and r.shape == b.shape == p.shape == o.shape == y.shape == (len(r), 5376)
+            and w.shape == (5376,) and i.shape == (len(r),)
+            and all(t.ndim == 2 and t.shape[1] == 5376 and t.stride(1) == 1 for t in (g, h, s))
+            and run("gate_p2p", (r, g, b, p, w, h, s, i, o, y), len(r), i.element_size() // 4, c_float(eps), cores=cores)):
+        return o, y
     _gate_p2p[(r.shape[0],)](
         r,
         g,

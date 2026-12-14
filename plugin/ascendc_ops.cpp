@@ -78,6 +78,81 @@ extern "C" __global__ __aicore__ void H3GateNorm5376(
     }
 }
 
+
+// Double-buffered fused Add(local+peer) + ResidualGate + RMSNorm + AdaLN (H=5376, AIV-only).
+// UB budget (194,560 B <= 196,608 B):
+//   in  (2 * 3*H*2)     = 64,512 B (R, local B, peer P)
+//   out (2 * 2*H*2)     = 43,008 B (O, Y)
+//   buf (2*H + 256) * 4 = 44,032 B (x[H], f[H], tmp[256])
+//   cache (4 * H * 2)   = 43,008 B (W, G, shift T, scale S in BF16)
+extern "C" __global__ __aicore__ void H3GateP2P5376(
+    GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR peer, GM_ADDR w, GM_ADDR h, GM_ADDR s,
+    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(R,r,B); GM(G,g,B); GM(A,b,B); GM(P,peer,B); GM(L,w,B); GM(T,h,B); GM(S,s,B);
+    GM(I,i,int32_t); GM(O,o,B); GM(Y,y,B);
+    TPipe p;
+    TQue<QuePosition::VECIN,2> in;
+    TQue<QuePosition::VECOUT,2> out;
+    TBuf<QuePosition::VECCALC> buf;
+    TBuf<QuePosition::VECIN> cache;
+    p.InitBuffer(in,2,3*H*2);
+    p.InitBuffer(out,2,2*H*2);
+    p.InitBuffer(buf,(2*H+256)*4);
+    p.InitBuffer(cache,4*H*2);
+    auto x=buf.Get<float>(), f=x[H], tmp=x[2*H];
+    auto cw=cache.Get<B>();
+    auto vs=p.FetchEventID(HardEvent::V_S);
+    DataCopy(cw,L,H);
+    PipeBarrier<PIPE_ALL>();
+    int last_idx=-1;
+    int stride=GetBlockNum();
+    for(int t=GetBlockIdx();t<rows+stride;t+=stride) {
+        if(t<rows) {
+            int64_t poff=(int64_t)t*H;
+            auto a=in.AllocTensor<B>();
+            DataCopy(a,R[poff],H);
+            DataCopy(a[H],A[poff],H);
+            DataCopy(a[2*H],P[poff],H);
+            in.EnQue(a);
+        }
+        if(t<stride) continue;
+        int row=t-stride;
+        int64_t off=(int64_t)row*H;
+        // A3 is little-endian. For int64 indices step=2 selects the low word.
+        int cur_idx=I.GetValue((int64_t)row*step);
+        if(cur_idx!=last_idx) {
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(cw[H],G[(int64_t)cur_idx*gs],H);
+            DataCopy(cw[2*H],T[(int64_t)cur_idx*hs],H);
+            DataCopy(cw[3*H],S[(int64_t)cur_idx*ss],H);
+            PipeBarrier<PIPE_ALL>();
+            last_idx=cur_idx;
+        }
+        auto a=in.DeQue<B>(), z=out.AllocTensor<B>();
+        F32(x,a[H],H); F32(f,a[2*H],H); Add(x,x,f,H);
+        BF(z,x,H); F32(x,z,H);
+        F32(f,cw[H],H); Mul(x,x,f,H);
+        F32(f,a,H); Add(x,x,f,H);
+        BF(z,x,H); F32(x,z,H);
+        Mul(f,x,x,H);
+        ReduceSum(tmp,f,tmp[8],H);
+        SetFlag<HardEvent::V_S>(vs);
+        WaitFlag<HardEvent::V_S>(vs);
+        float var=tmp.GetValue(0)*(1.0f/H);
+        float inv=1.0f/sqrt(var+eps);
+        Muls(x,x,inv,H);
+        F32(f,cw,H); Mul(x,x,f,H);
+        F32(f,cw[3*H],H); Adds(f,f,1.f,H); Mul(x,x,f,H);
+        F32(f,cw[2*H],H); Add(x,x,f,H);
+        BF(z[H],x,H);
+        in.FreeTensor(a); out.EnQue(z);
+        auto res=out.DeQue<B>();
+        DataCopy(O[off],res,H); DataCopy(Y[off],res[H],H);
+        out.FreeTensor(res);
+    }
+}
+
 extern "C" __global__ __aicore__ void H3LaserUnpack(GM_ADDR src, GM_ADDR dst,
                                                        int n,int pad) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -215,6 +290,10 @@ extern "C" int aiv() {
 extern "C" void gate(int n,void* stream,uint8_t*r,uint8_t*g,uint8_t*b,uint8_t*w,
     uint8_t*h,uint8_t*s,uint8_t*i,uint8_t*o,uint8_t*y,int rows,int step,float eps,int gs,int hs,int ss) {
     H3GateNorm5376 LAUNCH(n) (r,g,b,w,h,s,i,o,y,rows,step,eps,gs,hs,ss);
+}
+extern "C" void gate_p2p(int n,void* stream,uint8_t*r,uint8_t*g,uint8_t*b,uint8_t*peer,uint8_t*w,
+    uint8_t*h,uint8_t*s,uint8_t*i,uint8_t*o,uint8_t*y,int rows,int step,float eps,int gs,int hs,int ss) {
+    H3GateP2P5376 LAUNCH(n) (r,g,b,peer,w,h,s,i,o,y,rows,step,eps,gs,hs,ss);
 }
 extern "C" void pack(int n,void* stream,uint8_t*x,uint8_t*qw,uint8_t*kw,uint8_t*t,
     uint8_t*q,uint8_t*k,uint8_t*v,int start,int count,int total,int used,int pad,float eps) {

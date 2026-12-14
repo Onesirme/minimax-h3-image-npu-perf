@@ -118,5 +118,50 @@ def install(mlp):
     return True
 
 
+
+
+def pack_nz(w):
+    n, k = w.shape
+    return w.view(n // 16, 16, k // 16, 16).permute(2, 0, 1, 3).contiguous()
+
+
+def unpack_nz(w):
+    k1, n1 = w.shape[:2]
+    return w.permute(1, 2, 0, 3).contiguous().view(n1 * 16, k1 * 16)
+
+
+def install_mm(layer):
+    import torch
+    import torch_npu
+    if getattr(layer, '_h3_m25_nz', False):
+        return True
+    w = layer.weight
+    if (w.device.type != 'npu' or w.dtype != torch.bfloat16 or w.ndim != 2
+            or getattr(w, 'shape', None) not in ((5376, 3584), (5376, 7168))
+            or getattr(layer, 'bias', None) is not None or getattr(layer, 'gather_output', False)):
+        return False
+    lib = load()
+    if lib is None or not hasattr(lib, 'launch_mm'):
+        return False
+    cores = lib.cores()
+    if cores <= 0:
+        return False
+    n, k = w.shape
+    raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
+    w.data = pack_nz(raw)
+    layer._h3_m25_nz = True
+    layer._h3_m25_shape = (n, k)
+
+    def mm_into(x_sl, out_sl):
+        lib.launch_mm((x_sl, w, out_sl), len(x_sl), k)
+
+    layer._h3_m25_mm = mm_into
+    layer._h3_m25_unpack = lambda: unpack_nz(w)
+    if ('m25', k) not in _seen:
+        print(f'[H3] CATLASS AIC-only GEMM active shape=({n}, {k}) cores={cores}', flush=True)
+        _seen.add(('m25', k))
+    return True
+
+
 if __name__ == "__main__":
     assert load(build=True) is not None

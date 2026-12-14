@@ -99,3 +99,19 @@ class DispatchTest(unittest.TestCase):
         self.assertFalse(rt.run("gate", ts))
         self.assertFalse(rt.run("pack", self.tensors(7)))
         self.current.assert_not_called()
+
+    def test_gate_p2p_default_and_index_widths(self):
+        os.environ.pop("H3_ASCENDC_GATE_P2P", None)
+        ts = self.tensors(10)
+        for j in (1, 5, 6):
+            ts[j].is_contiguous.return_value = False
+        for dtype, step, rows in ((torch.int32, 1, 12544), (torch.int64, 2, 49664)):
+            ts[7].dtype = dtype
+            self.assertTrue(rt.run("gate_p2p", ts, rows, step, 1e-6))
+            args = self.lib.queued_gate_p2p.call_args.args
+            self.assertEqual(args[:2], (40, ts))
+            self.assertEqual(args[-6:], (rows, step, 1e-6, 32256, 32256, 32256))
+        self.assertTrue(rt.run("gate_p2p", ts, 12544, 2, 1e-6, cores=12))
+        self.assertEqual(self.lib.queued_gate_p2p.call_args.args[0], 12)
+        os.environ["H3_ASCENDC_GATE_P2P"] = "0"
+        self.assertFalse(rt.run("gate_p2p", ts, 12544, 1, 1e-6))

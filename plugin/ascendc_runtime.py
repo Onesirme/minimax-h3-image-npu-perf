@@ -80,7 +80,7 @@ def load(build=False):
         spec = importlib.util.spec_from_file_location("_h3_ascendc_ext", so)
         lib = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(lib)
-        for name in ("gate", "pack", "unpack"):
+        for name in ("gate", "gate_p2p", "pack", "unpack"):
             getattr(lib, "queued_" + name)
         _lib = lib
         return lib
@@ -90,32 +90,40 @@ def load(build=False):
         return None
 
 
-def run(name, tensors, *params):
-    if os.getenv("H3_ASCENDC_" + name.upper(), "1" if name == "pack" else "0") != "1":
+def aiv_count():
+    lib = load()
+    return 0 if lib is None else int(lib.aiv())
+
+
+def run(name, tensors, *params, cores=None):
+    if os.getenv("H3_ASCENDC_" + name.upper(), "1" if name in ("pack", "gate_p2p") else "0") != "1":
         return False
     lib = load()
     if lib is None:
         return False
     import torch
-    strided = (1, 4, 5) if name == "gate" else ()
+    strided = (1, 4, 5) if name == "gate" else ((1, 5, 6) if name == "gate_p2p" else ())
     if any(t.device != tensors[0].device or t.device.type != "npu" or
            (j not in strided and not t.is_contiguous()) for j, t in enumerate(tensors)):
         return False
     if any(t.dtype != torch.bfloat16 for t in (
             tensors[:6] + tensors[7:] if name == "gate" else
+            tensors[:7] + tensors[8:] if name == "gate_p2p" else
             tensors[:-1] if name == "pack" else tensors)):
         return False
-    if name == "gate":
-        if tensors[6].dtype not in (torch.int32, torch.int64):
+    if name in ("gate", "gate_p2p"):
+        idx_pos = 6 if name == "gate" else 7
+        if tensors[idx_pos].dtype not in (torch.int32, torch.int64):
             return False
         if any(tensors[j].stride(1) != 1 or tensors[j].stride(0) % 16 for j in strided):
             return False
         params += tuple(tensors[j].stride(0) for j in strided)
     if name == "pack" and tensors[-1].dtype != torch.float16:
         return False
-    cores = lib.aiv()
-    if cores <= 0:
+    full_cores = lib.aiv()
+    if full_cores <= 0:
         return False
+    cores = full_cores if cores is None else max(1, min(int(cores), full_cores))
     scalars = tuple(v.value if isinstance(v, c_float) else v for v in params)
     getattr(lib, "queued_" + name)(cores, tensors, *scalars)
     if name not in _active:
@@ -123,6 +131,9 @@ def run(name, tensors, *params):
         if name == "gate":
             print(f"[H3] ascendc gate_norm active (aiv={cores}, rows={params[0]}, "
                   f"idx_dtype={tensors[6].dtype})", flush=True)
+        elif name == "gate_p2p":
+            print(f"[H3] ascendc gate_p2p active (aiv={cores}, rows={params[0]}, "
+                  f"idx_dtype={tensors[7].dtype})", flush=True)
         elif name == "unpack":
             print(f"[H3] ascendc unpack active (aiv={cores}, total={params[0]}, pad={params[1]})", flush=True)
         else:

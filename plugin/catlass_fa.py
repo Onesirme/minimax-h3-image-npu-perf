@@ -78,8 +78,8 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
     cores = lib.cores()
     dev = q.device
     ws = _ws.get(dev)
-    mode = int(os.getenv("H3_M12_MODE", "35123"))
-    q_blocks, slots = (3, 4) if mode == 35123 else (2, 3)
+    mode = int(os.getenv("H3_M12_MODE", "35124"))
+    q_blocks, slots = (3, 4) if mode in (35123, 35124) else (2, 3)
     need = cores * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)

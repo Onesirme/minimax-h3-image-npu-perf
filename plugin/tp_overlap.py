@@ -29,14 +29,17 @@ def p2p_chunks(rows, is_fc2=False):
     return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
 
 
-def project_chunks(x, weight, reduce_async, chunks):
+def project_chunks(x, weight, reduce_async, chunks, mm_fn=None, out_dim=None):
     # Keep the output alive until HCCL finishes all disjoint row ranges.
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
-    out = x.new_empty((len(x), weight.shape[0]))
+    out = x.new_empty((len(x), weight.shape[0] if out_dim is None else out_dim))
     pending = []
     try:
         for rows, local in zip(x.split(size), out.split(size)):
-            torch.mm(rows, weight.t(), out=local)
+            if mm_fn is not None:
+                mm_fn(rows, local)
+            else:
+                torch.mm(rows, weight.t(), out=local)
             pending.append(reduce_async(local))
     finally:
         for work in pending:
@@ -112,7 +115,7 @@ def warm_wave3_gate(args, chunks):
     return True
 
 
-def project_gated(x, weight, reduce_async, chunks, args, side):
+def project_gated(x, weight, reduce_async, chunks, args, side, mm_fn=None):
     from gate_pad import padded_norm_into
 
     r, g, w, shift, scale, idx, eps = args
@@ -126,7 +129,10 @@ def project_gated(x, weight, reduce_async, chunks, args, side):
     try:
         for start in range(0, len(x), size):
             sl = slice(start, start + size)
-            torch.mm(x[sl], weight.t(), out=buf[sl])
+            if mm_fn is not None:
+                mm_fn(x[sl], buf[sl])
+            else:
+                torch.mm(x[sl], weight.t(), out=buf[sl])
             pending.append(reduce_async(buf[sl]))
             with torch.npu.stream(side):
                 pending[-1].wait()
@@ -154,24 +160,76 @@ def _get_p2p_scratch(scratch, r):
     return pair[0][:n], pair[1][:n]
 
 
-def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None):
+
+def p2p_slices(n, chunks, is_fc2=False):
+    """Non-uniform 256-aligned chunk slices tailored to mm vs p2p+gate balance."""
+    if os.getenv("H3_P2P_TAPER", "1") != "1" or n <= 20000:
+        size = (n + chunks * 256 - 1) // (chunks * 256) * 256
+        return [slice(start, min(start + size, n)) for start in range(0, n, size)]
+    if n > 35000:
+        # B=3: fc2 is compute-bound (tapered 6), out_proj is balanced (diamond 6)
+        weights = (34, 24, 18, 12, 8, 4) if is_fc2 else (10, 18, 24, 22, 16, 10)
+    else:
+        # B=2: fc2 tapered 5, out_proj uniform 4
+        weights = (38, 26, 18, 12, 6) if is_fc2 else (1, 1, 1, 1)
+    total_w = sum(weights)
+    slices, pos = [], 0
+    for i, wt in enumerate(weights):
+        end = n if i == len(weights) - 1 else min(n, pos + max(256, int(round(n * wt / total_w / 256.0)) * 256))
+        if end > pos:
+            slices.append(slice(pos, end))
+            pos = end
+    if pos < n:
+        slices[-1] = slice(slices[-1].start, n)
+    return slices
+
+
+def p2p_overlap_cores(is_fc2=False, n=0):
+    """Absolute HBM-BW AIV budget for overlapped chunks (safe & optimal on both 48-AIV 9382 and 40-AIV 9362)."""
+    if os.getenv("H3_P2P_AIV_THROTTLE", "1") != "1":
+        return None
+    try:
+        from ascendc_runtime import aiv_count
+        full = aiv_count()
+    except Exception:
+        return None
+    if full <= 0:
+        return None
+    # Verified on 40-AIV & 48-AIV TP2 audit (f9b757.log): avoids the 10-core fc2 & 14-core out_proj cliffs on 9362.
+    target = (12 if n > 35000 else 14) if is_fc2 else (20 if n > 35000 else 16)
+    return max(1, min(full, target))
+
+
+def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None, mm_fn=None):
     from gate_pad import p2p_gate_into
 
     r, g, w, shift, scale, idx, eps = args
     n = len(x)
-    size = (n + chunks * 256 - 1) // (chunks * 256) * 256
+    is_fc2 = x.shape[1] != 3584
+    slices = p2p_slices(n, chunks, is_fc2=is_fc2)
+    ov_cores = p2p_overlap_cores(is_fc2=is_fc2, n=n) if len(slices) > 1 and n > 20000 else None
     loc, peer_buf = _get_p2p_scratch(scratch, r)
     o = torch.empty_like(r)
     # Only the output of the attention projection feeds FC1.
     y = pad256.gate_output(r) if x.shape[1] == 3584 and pad256.enabled(r) else torch.empty_like(r)
+    evs = None
+    if comm is not None:
+        evs = scratch.get("evs") if scratch is not None else None
+        if evs is None or len(evs) < len(slices):
+            evs = [torch.npu.Event() for _ in range(len(slices))]
+            if scratch is not None:
+                scratch["evs"] = evs
     main = torch.npu.current_stream()
     side.wait_stream(main)
+    last = len(slices) - 1
     try:
-        for start in range(0, n, size):
-            sl = slice(start, min(start + size, n))
-            torch.mm(x[sl], weight.t(), out=loc[sl])
+        for ci, sl in enumerate(slices):
+            if mm_fn is not None:
+                mm_fn(x[sl], loc[sl])
+            else:
+                torch.mm(x[sl], weight.t(), out=loc[sl])
             if comm is not None:
-                ev = torch.npu.Event()
+                ev = evs[ci]
                 ev.record(main)
                 with torch.npu.stream(comm):
                     comm.wait_event(ev)
@@ -181,7 +239,11 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
             with torch.npu.stream(side):
                 for wk in works:
                     wk.wait()
-                p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
+                c = None if ci == last else ov_cores
+                if c is None:
+                    p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl])
+                else:
+                    p2p_gate_into(r[sl], g, loc[sl], peer_buf[sl], w, shift, scale, idx[sl], eps, o[sl], y[sl], cores=c)
     except BaseException:
         side.synchronize()
         if comm is not None:
@@ -224,19 +286,34 @@ def enable_overlap(pipeline, chunks):
         @wraps(native)
         def run(x):
             nonlocal warm_gate
+            mm_fn = getattr(layer, "_h3_m25_mm", None)
+            w_shape = getattr(layer, "_h3_m25_shape", layer.weight.shape)
             if (torch.is_grad_enabled() or x.device.type != "npu"
                     or x.ndim != 2 or x.shape[0] < 16384 or x.dtype != torch.bfloat16
                     or layer.weight.dtype != x.dtype or not x.is_contiguous()
                     or layer.bias is not None or not layer.input_is_parallel
                     or not layer.reduce_results or layer.tp_size != 2
                     or not isinstance(layer.quant_method, UnquantizedLinearMethod)):
+                if mm_fn is not None:
+                    # Safe fallback for small-M (e.g. warmup S=600) or non-standard shapes with M25 packed weights
+                    if (not torch.is_grad_enabled() and x.device.type == "npu" and x.ndim == 2
+                            and x.dtype == torch.bfloat16 and x.is_contiguous()
+                            and x.shape[1] == w_shape[1] and len(x) > 0):
+                        y = x.new_empty((len(x), w_shape[0]))
+                        mm_fn(x, y)
+                    else:
+                        w2d = layer._h3_m25_unpack()
+                        y = torch.matmul(x, w2d.t())
+                    if layer.reduce_results:
+                        dist.all_reduce(y, group=group)
+                    return (y, None) if layer.return_bias else y
                 return native(x)
             actual = adaptive_chunks(len(x), chunks)
             if actual not in logged_chunks:
                 print(f"[H3] async TP2 all_reduce chunks={actual} rows={x.shape[0]}", flush=True)
                 logged_chunks.add(actual)
             ctx = consumer.get() if gated else None
-            if ctx is not None and ctx[0] is layer and layer.weight.shape == (5376, x.shape[1]):
+            if ctx is not None and ctx[0] is layer and w_shape == (5376, x.shape[1]):
                 args = ctx[1]()
                 if args is not None and len(args[0]) == len(x):
                     if warm_gate and len(x) < 32768:
@@ -247,20 +324,21 @@ def enable_overlap(pipeline, chunks):
                             mem_probe(pipeline._dit_rank, "after_empty_cache")
                     if use_p2p:
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
-                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch, comm=comm_stream)
+                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch,
+                                                 comm=comm_stream, mm_fn=mm_fn)
                         if (name, p_ch, "p2p") not in seen:
                             print(f"[H3] p2p_gate_overlap {name} chunks={p_ch} rows={len(x)}", flush=True)
                             seen.add((name, p_ch, "p2p"))
                         return (pair, None) if layer.return_bias else pair
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
-                                         actual, args, ctx[2])
+                                         actual, args, ctx[2], mm_fn=mm_fn)
                     if (name, actual) not in seen:
                         print(f"[H3] gate_overlap {name} chunks={actual} rows={len(x)}", flush=True)
                         seen.add((name, actual))
                     return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
-                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual)
+                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual, mm_fn=mm_fn, out_dim=w_shape[0])
             return (y, None) if layer.return_bias else y
 
         layer.forward = run
