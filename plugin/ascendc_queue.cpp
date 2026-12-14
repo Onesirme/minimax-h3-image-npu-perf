@@ -12,6 +12,7 @@ extern "C" {
 int aiv();
 void pack(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int, int, int, float);
 void gate(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
+void gate_p2p(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
 void unpack(int, void*, Ptr, Ptr, int, int);
 }
 
@@ -66,6 +67,24 @@ static PyObject* queued_gate(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+
+static PyObject* queued_gate_p2p(PyObject*, PyObject* args) {
+    int cores, rows, step, gs, hs, ss;
+    float eps;
+    PyObject* ts;
+    if (!PyArg_ParseTuple(args, "iOiifiii", &cores, &ts, &rows, &step, &eps, &gs, &hs, &ss))
+        return nullptr;
+    const Args<10> a(ts);
+    const auto p = a.ptr;
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    OpCommand::RunOpApi("H3GateP2P", [cores, stream, p, rows, step, eps, gs, hs, ss]() -> int {
+        gate_p2p(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9],
+                 rows, step, eps, gs, hs, ss);
+        return 0;
+    });
+    Py_RETURN_NONE;
+}
+
 static PyObject* queued_unpack(PyObject*, PyObject* args) {
     int cores, total, pad;
     PyObject* ts;
@@ -110,6 +129,7 @@ static PyMethodDef methods[] = {
     {"aiv", core_count, METH_NOARGS, nullptr},
     {"queued_pack", checked<queued_pack>, METH_VARARGS, nullptr},
     {"queued_gate", checked<queued_gate>, METH_VARARGS, nullptr},
+    {"queued_gate_p2p", checked<queued_gate_p2p>, METH_VARARGS, nullptr},
     {"queued_unpack", checked<queued_unpack>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}
 };

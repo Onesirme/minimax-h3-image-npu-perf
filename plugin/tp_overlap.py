@@ -164,14 +164,21 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
     o = torch.empty_like(r)
     # Only the output of the attention projection feeds FC1.
     y = pad256.gate_output(r) if x.shape[1] == 3584 and pad256.enabled(r) else torch.empty_like(r)
+    evs = None
+    if comm is not None:
+        evs = scratch.get("evs") if scratch is not None else None
+        if evs is None or len(evs) < chunks:
+            evs = [torch.npu.Event() for _ in range(chunks)]
+            if scratch is not None:
+                scratch["evs"] = evs
     main = torch.npu.current_stream()
     side.wait_stream(main)
     try:
-        for start in range(0, n, size):
+        for ci, start in enumerate(range(0, n, size)):
             sl = slice(start, min(start + size, n))
             torch.mm(x[sl], weight.t(), out=loc[sl])
             if comm is not None:
-                ev = torch.npu.Event()
+                ev = evs[ci]
                 ev.record(main)
                 with torch.npu.stream(comm):
                     comm.wait_event(ev)
