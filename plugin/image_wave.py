@@ -141,15 +141,14 @@ def encode(pipeline, parsed, image, text, noise_npu=None):
     return branch, noise_npu
 
 
-def _cpu_noise(p, image, h, w):
+def _cpu_noise(p, slot):
     rng = torch.Generator(device="cpu").manual_seed(p["seed"])
-    return torch.randn(1, image._LATENT_CHANNELS, 1, h, w, generator=rng,
-                       device="cpu", dtype=torch.float32)
+    torch.randn(slot.shape, generator=rng, out=slot)
 
 
 def _wave_noise(pipeline, parsed, image):
     """Only the same-canvas, reference-free CPU RNG path can share this draw."""
-    if os.getenv("H3_WAVE_NOISE", "0") != "1":
+    if os.getenv("H3_WAVE_NOISE", "1") != "1":
         return None
     group = pipeline._vae_group
     if (len(parsed) < 2 or group is None or dist.get_world_size(group) != 2
@@ -161,7 +160,15 @@ def _wave_noise(pipeline, parsed, image):
         return None
     with torch.inference_mode(False):
         if dist.get_rank(group) == 0:
-            raw = torch.cat([_cpu_noise(p, image, h, w).to(pipeline.device) for p in parsed])
+            shape = (len(parsed), image._LATENT_CHANNELS, 1, h, w)
+            buf = getattr(pipeline, "_h3_noise_buffer", None)
+            if buf is None or buf.shape != shape:
+                buf = torch.empty(shape, device="cpu", dtype=torch.float32,
+                                  pin_memory=torch.device(pipeline.device).type != "cpu")
+                pipeline._h3_noise_buffer = buf
+            for p, slot in zip(parsed, buf.split(1)):
+                _cpu_noise(p, slot)
+            raw = buf.to(pipeline.device, non_blocking=True)
             noise = image.minimax_h3_patchify_video_latent(raw, patch_size=list(image._PATCH))
         else:
             noise = torch.empty((len(parsed) * (h // ph) * (w // pw),
@@ -201,8 +208,8 @@ def denoise_pair(pipeline, parsed, image):
     from tp_overlap import mem_probe
     _st = os.getenv("H3_STAGE_TIME") == "1" and pipeline._dit_rank == 0
     _t0 = time.perf_counter() if _st else 0.0
-    pending = _wave_noise(pipeline, parsed, image)
     texts = text_pair(pipeline, parsed, image)
+    pending = _wave_noise(pipeline, parsed, image)
     if _st: torch.npu.synchronize()
     _t1 = time.perf_counter() if _st else 0.0
     mem_probe(pipeline._dit_rank, "text_encode_wave")

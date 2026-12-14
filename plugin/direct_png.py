@@ -132,8 +132,8 @@ def _png_buffer(h, w):
     size = raw + 5*((raw + 65534)//65535) + 63
     if size > 0x7fffffff:
         raise ValueError("image exceeds single IDAT limit")
-    pool = LifoQueue(maxsize=2)
-    for _ in range(2):
+    pool = LifoQueue(maxsize=3)
+    for _ in range(3):
         buf = np.empty(size, dtype=np.uint8)
         buf[::4096] = 0
         pool.put(memoryview(buf))
@@ -146,8 +146,8 @@ _raw_b64_stash = ContextVar("h3_raw_b64", default=None)
 
 @lru_cache(maxsize=2)
 def _b64_pool(size):
-    pool = LifoQueue(maxsize=2)
-    for _ in range(2):
+    pool = LifoQueue(maxsize=3)
+    for _ in range(3):
         buf = bytearray(size)
         for i in range(0, size, 4096):
             buf[i] = 0

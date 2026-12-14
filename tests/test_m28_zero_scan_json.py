@@ -107,7 +107,7 @@ def test_multi_testclient(render):
 
 def test_url_and_exhaustion(render):
     x = rgb()
-    for result in (render([x], "https://example.org"), render([x, x, x])):
+    for result in (render([x], "https://example.org"), render([x, x, x, x])):
         assert type(result) is Result
         assert all(item.b64_json == png.encode_png(x)[0] for item in result.data)
 
@@ -116,7 +116,8 @@ def test_url_and_exhaustion(render):
 def test_release(render, error):
     x = rgb()
     pool = png._b64_pool(len(png.encode_png(x)[0]))
-    response = render([x, x])
+    response = render([x, x, x])
+    assert len(response.stash) == 3
     assert pool.empty()
 
     async def fail(message):
@@ -130,7 +131,7 @@ def test_release(render, error):
     import gc
     gc.collect()
     assert not response.stash
-    assert pool.qsize() == 2
+    assert pool.qsize() == 3
 
 
 def test_uvicorn(render):
@@ -244,3 +245,31 @@ def test_raw_part_slice_shares_storage():
     chunk = part[:]
     assert isinstance(chunk, memoryview)
     assert chunk.obj is part.obj
+
+
+def test_three_png_and_b64_slots(render):
+    import gc
+
+    pool = png._png_buffer(640, 640)
+    slots = [pool.get_nowait() for _ in range(3)]
+    stash = {}
+    try:
+        assert pool.empty() and len({id(slot.obj) for slot in slots}) == 3
+        b64 = png._b64_pool(4 * ((len(slots[0]) + 2) // 3))
+        assert b64.qsize() == 3
+        for slot in slots:
+            slot[:] = bytes(len(slot))
+            assert png._encode_into_slot(png._library(), slot, stash) in stash
+        assert len(stash) == 3 and b64.empty()
+        held = next(iter(stash.values()))[0][:1]
+        fast._release(stash)
+        gc.collect()
+        assert b64.qsize() == 2
+        held.release()
+        gc.collect()
+        assert b64.qsize() == 3
+    finally:
+        fast._release(stash)
+        for slot in slots:
+            pool.put_nowait(slot)
+    assert pool.qsize() == 3

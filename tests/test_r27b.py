@@ -15,7 +15,7 @@ import vae_fusion
 
 
 def test_rank_zero_draw_and_patchify(monkeypatch):
-    monkeypatch.setenv("H3_WAVE_NOISE", "1")
+    monkeypatch.delenv("H3_WAVE_NOISE", raising=False)
     def patch(x, patch_size):
         assert patch_size == [1, 2, 2]
         return x.reshape(-1, 3, 1, 2, 2, 3, 2).permute(0, 2, 3, 5, 1, 4, 6).reshape(-1, 12)
@@ -37,6 +37,14 @@ def test_rank_zero_draw_and_patchify(monkeypatch):
         rng = torch.Generator(device="cpu").manual_seed(p["seed"])
         ref = torch.randn(1, 3, 1, 4, 6, generator=rng, dtype=torch.float32)
         assert torch.equal(part, patch(ref, [1, 2, 2]))
+    buf = pipe._h3_noise_buffer
+    wave._noise_parts(wave._wave_noise(pipe, parsed, image), 3)
+    assert pipe._h3_noise_buffer is buf
+    wave._noise_parts(wave._wave_noise(pipe, parsed[:2], image), 2)
+    assert pipe._h3_noise_buffer.shape == (2, 3, 1, 4, 6)
+    monkeypatch.setenv("H3_WAVE_NOISE", "0")
+    assert wave._wave_noise(pipe, parsed, image) is None
+    monkeypatch.delenv("H3_WAVE_NOISE")
     monkeypatch.setattr(wave.dist, "get_rank", lambda g: 1)
     monkeypatch.setattr(wave, "_cpu_noise", Mock(side_effect=AssertionError))
     assert wave._wave_noise(pipe, parsed, image)[0].shape == (18, 12)
@@ -101,3 +109,24 @@ def test_static_mlp_nz_only():
     mlp.gate_up_proj = proj((4096, 5120))
     text_fusion._install_mlp_nz(mlp, npu)
     assert npu.npu_format_cast.call_count == 2
+
+
+def test_text_before_wave_noise(monkeypatch):
+    import pytest
+
+    module = "vllm_omni.diffusion.models.minimax_h3.batched_packing"
+    monkeypatch.setitem(sys.modules, module, NS(minimax_h3_batched_forward_kwargs=None))
+    calls = []
+
+    class StopAfterNoise(Exception):
+        pass
+
+    def noise(*args):
+        calls.append("noise")
+        raise StopAfterNoise
+
+    monkeypatch.setattr(wave, "text_pair", lambda *args: calls.append("text"))
+    monkeypatch.setattr(wave, "_wave_noise", noise)
+    with pytest.raises(StopAfterNoise):
+        wave.denoise_pair(NS(device="cpu", _dit_rank=0), [], None)
+    assert calls == ["text", "noise"]
