@@ -29,14 +29,17 @@ def p2p_chunks(rows, is_fc2=False):
     return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
 
 
-def project_chunks(x, weight, reduce_async, chunks, mm_fn=None):
+def project_chunks(x, weight, reduce_async, chunks, mm_fn=None, out_dim=None):
     # Keep the output alive until HCCL finishes all disjoint row ranges.
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
-    out = x.new_empty((len(x), weight.shape[0]))
+    out = x.new_empty((len(x), weight.shape[0] if out_dim is None else out_dim))
     pending = []
     try:
         for rows, local in zip(x.split(size), out.split(size)):
-            torch.mm(rows, weight.t(), out=local)
+            if mm_fn is not None:
+                mm_fn(rows, local)
+            else:
+                torch.mm(rows, weight.t(), out=local)
             pending.append(reduce_async(local))
     finally:
         for work in pending:
@@ -126,7 +129,7 @@ def project_gated(x, weight, reduce_async, chunks, args, side, mm_fn=None):
     try:
         for start in range(0, len(x), size):
             sl = slice(start, start + size)
-            if mm_fn is not None and (sl.stop - sl.start) % 16 == 0:
+            if mm_fn is not None:
                 mm_fn(x[sl], buf[sl])
             else:
                 torch.mm(x[sl], weight.t(), out=buf[sl])
@@ -221,7 +224,7 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
     last = len(slices) - 1
     try:
         for ci, sl in enumerate(slices):
-            if mm_fn is not None and (sl.stop - sl.start) % 16 == 0:
+            if mm_fn is not None:
                 mm_fn(x[sl], loc[sl])
             else:
                 torch.mm(x[sl], weight.t(), out=loc[sl])
@@ -295,7 +298,7 @@ def enable_overlap(pipeline, chunks):
                     # Safe fallback for small-M (e.g. warmup S=600) or non-standard shapes with M25 packed weights
                     if (not torch.is_grad_enabled() and x.device.type == "npu" and x.ndim == 2
                             and x.dtype == torch.bfloat16 and x.is_contiguous()
-                            and x.shape[1] == w_shape[1] and len(x) > 0 and len(x) % 16 == 0):
+                            and x.shape[1] == w_shape[1] and len(x) > 0):
                         y = x.new_empty((len(x), w_shape[0]))
                         mm_fn(x, y)
                     else:
@@ -335,7 +338,7 @@ def enable_overlap(pipeline, chunks):
                         seen.add((name, actual))
                     return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
-                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual, mm_fn=mm_fn)
+                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual, mm_fn=mm_fn, out_dim=w_shape[0])
             return (y, None) if layer.return_bias else y
 
         layer.forward = run
