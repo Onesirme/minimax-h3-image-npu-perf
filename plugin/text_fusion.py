@@ -121,6 +121,89 @@ def install_text_fusion(pipeline):
             mlp.forward = mlp_fwd
             fused_mlp += 1
 
+    if os.getenv("H3_TEXT_GRAPH", "1") == "1" and hasattr(model, "rotary_emb") and len(layers) % 2 == 0:
+        orig_model_fwd = model.forward
+        inv_freq_cache = {}
+        graph_cache = {}
+
+        def _get_inv_freq(device):
+            inv = inv_freq_cache.get(device)
+            if inv is None:
+                inv = model.rotary_emb._get_inv_freq(device)
+                inv_freq_cache[device] = inv
+            return inv
+
+        @wraps(orig_model_fwd)
+        def model_fwd(inputs_embeds, positions, *, visual_pos_masks=None,
+                      deepstack_visual_embeds=None, rotary_inv_freq=None):
+            if (torch.is_grad_enabled() or visual_pos_masks is not None
+                    or deepstack_visual_embeds is not None
+                    or inputs_embeds.ndim != 3 or inputs_embeds.dtype != torch.bfloat16
+                    or inputs_embeds.device.type != "npu"
+                    or os.getenv("H3_TEXT_GRAPH", "1") != "1"
+                    or os.getenv("H3_TEXT_PEER_HBM", "1") != "1"):
+                return orig_model_fwd(
+                    inputs_embeds, positions, visual_pos_masks=visual_pos_masks,
+                    deepstack_visual_embeds=deepstack_visual_embeds,
+                    rotary_inv_freq=rotary_inv_freq,
+                )
+            ctx = getattr(owner(), "_h3_peer_ctx", None) if owner is not None else None
+            bsz, seqlen, hdim = inputs_embeds.shape
+            if (ctx is None or not ctx.loc_bufs or not all(ctx.used) or (ctx.ping & 1) != 0
+                    or bsz not in (1, 2, 3) or not (1 <= seqlen <= 512) or hdim != 5120):
+                inv = rotary_inv_freq if rotary_inv_freq is not None else _get_inv_freq(positions.device)
+                return orig_model_fwd(
+                    inputs_embeds, positions, visual_pos_masks=visual_pos_masks,
+                    deepstack_visual_embeds=deepstack_visual_embeds,
+                    rotary_inv_freq=inv,
+                )
+            b_pad = 3 if bsz in (2, 3) else bsz
+            s_pad = ((seqlen + 127) // 128) * 128
+            if b_pad * s_pad * hdim > ctx.loc_bufs[0].numel():
+                inv = rotary_inv_freq if rotary_inv_freq is not None else _get_inv_freq(positions.device)
+                return orig_model_fwd(
+                    inputs_embeds, positions, visual_pos_masks=visual_pos_masks,
+                    deepstack_visual_embeds=deepstack_visual_embeds,
+                    rotary_inv_freq=inv,
+                )
+            if b_pad != bsz or s_pad != seqlen:
+                h_in = inputs_embeds.new_zeros((b_pad, s_pad, hdim))
+                h_in[:bsz, :seqlen].copy_(inputs_embeds)
+                p_in = torch.arange(s_pad, device=positions.device, dtype=positions.dtype).view(1, 1, -1).expand(3, b_pad, -1).clone()
+                p_in[:, :bsz, :seqlen].copy_(positions)
+            else:
+                h_in = inputs_embeds.contiguous()
+                p_in = positions
+            inv = rotary_inv_freq if rotary_inv_freq is not None else _get_inv_freq(p_in.device)
+            cos, sin = model.rotary_emb(h_in, p_in, inv_freq=inv)
+            cos = cos.contiguous()
+            sin = sin.contiguous()
+            stream_id = torch.npu.current_stream().npu_stream
+            key = (inputs_embeds.device, stream_id, b_pad, s_pad)
+            entry = graph_cache.get(key)
+            if entry is None:
+                st_h = h_in.clone()
+                st_c = cos.clone()
+                st_s = sin.clone()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    h = st_h
+                    for dec in layers:
+                        h = dec(h, position_embeddings=(st_c, st_s))
+                    st_out = h
+                entry = (graph, st_h, st_c, st_s, st_out)
+                graph_cache[key] = entry
+                print(f"[H3] Qwen3-VL NPUGraph captured shape=({b_pad}, {s_pad}) layers={len(layers)}", flush=True)
+            else:
+                graph, st_h, st_c, st_s, st_out = entry
+                st_h.copy_(h_in)
+                st_c.copy_(cos)
+                st_s.copy_(sin)
+            graph.replay()
+            return st_out[:bsz, :seqlen].clone()
+
+        model.forward = model_fwd
+
     model._h3_text_fused = True
     print(f"[H3] text_fusion installed: attn={fused_attn} mlp={fused_mlp} (fused QKV + GateUp + npu_swiglu)", flush=True)
     return True

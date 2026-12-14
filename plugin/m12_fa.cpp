@@ -575,10 +575,9 @@ __global__ __aicore__ void m14_3q(GM_ADDR q_addr, GM_ADDR k_addr, GM_ADDR v_addr
                     for (int c = 0; c < 128; c += 64)
                         Mul(acc[c], acc[c], broad, 64, qCount * R, BinaryRepeatParams{1, 1, 0, 16, 16, 1});
                     fence<HardEvent::MTE2_V>();
-                    for (uint32_t i = 0; i < qCount; ++i) {
-                        Cast(tmp_o, pin[i * R * D], RoundMode::CAST_NONE, R * D); VBAR;
-                        Add(acc[i * R * D], acc[i * R * D], tmp_o, R * D); VBAR;
-                    }
+                    VBAR;
+                    Axpy(acc, pin, half(1.0f), qCount * R * D);
+                    VBAR;
                     fence<HardEvent::V_MTE2>();
                 }
             }
@@ -829,10 +828,9 @@ __global__ __aicore__ void m22_3q_cont(GM_ADDR q_addr, GM_ADDR k_addr, GM_ADDR v
                 for (int c = 0; c < 128; c += 64)
                     Mul(acc[c], acc[c], broad, 64, pCount * R, BinaryRepeatParams{1, 1, 0, 16, 16, 1});
                 fence<HardEvent::MTE2_V>();
-                for (uint32_t i = 0; i < pCount; ++i) {
-                    Cast(tmp_o, pin[i * R * D], RoundMode::CAST_NONE, R * D); VBAR;
-                    Add(acc[i * R * D], acc[i * R * D], tmp_o, R * D); VBAR;
-                }
+                VBAR;
+                Axpy(acc, pin, half(1.0f), pCount * R * D);
+                VBAR;
                 if (pj + 1 == nk) {
                     auto sumSrc = (pt_idx + 1 < ntasks) ? sum_prev : st[3 * R];
                     for (uint32_t i = 0; i < pCount; ++i) {

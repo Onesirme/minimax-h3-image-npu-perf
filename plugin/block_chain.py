@@ -55,9 +55,9 @@ def gate_args(x, gate, norm, shift, scale, idx):
     return x, gate, w, shift, scale, idx, norm.variance_epsilon
 
 
-def consume(module, layer, args, side, h, **kwargs):
+def consume(module, layer, args, side, h, post_cb=None, **kwargs):
     from tp_overlap import consumer
-    token = consumer.set((layer, args, side))
+    token = consumer.set((layer, args, side) if post_cb is None else (layer, args, side, post_cb))
     try:
         return module(h, **kwargs)
     finally:
@@ -134,7 +134,8 @@ def install_chain(model, ops):
             kw = dict(attention, reference_kv_layer_index=block.layer_index)
             if getattr(block.attn, "vdn", None) is None:
                 h = consume(block.attn, block.attn.out_proj,
-                            lambda: gate_args(x, gate, n, shift2, scale2, idx), side, h, **kw)
+                            lambda: gate_args(x, gate, n, shift2, scale2, idx), side, h,
+                            post_cb=getattr(block.mlp, "_h3_strassen_prep", None), **kw)
             else:
                 h = block.attn(h, **kw)
             if isinstance(h, tuple):

@@ -107,6 +107,7 @@ class PeerHBMContext:
         self.ping = 0
         self.evs = [torch.npu.Event() for _ in range(_PEER_MAX_CHUNKS)]
         self.ev_done = torch.npu.Event()
+        self.ev_start = torch.npu.Event()
 
     def close(self):
         for h in self.my_done + self.peer_done:
@@ -464,7 +465,7 @@ def p2p_overlap_cores(is_fc2=False, n=0):
     return max(1, min(full, target))
 
 
-def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None):
+def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None):
     """Zero-copy Direct Peer-HBM overlap with CANN hardware cross-die notifies."""
     r, g, w, shift, scale, idx, eps = args
     n = len(x)
@@ -489,6 +490,8 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None):
     last = len(slices) - 1
     main = torch.npu.current_stream()
     try:
+        if not is_fc2 and post_cb is not None:
+            peer_ctx.ev_start.record(main)
         if peer_ctx.used[bi]:
             lib.queued_wait_notify(peer_ctx.my_done[bi])
         for ci, sl in enumerate(slices):
@@ -498,7 +501,11 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None):
                 torch.mm(x[sl], weight.t(), out=loc[sl])
             lib.queued_record_notify(peer_ready[ci])
             evs[ci].record(main)
+        strassen_state = None
         with torch.npu.stream(side):
+            if not is_fc2 and post_cb is not None:
+                side.wait_event(peer_ctx.ev_start)
+                strassen_state = post_cb("init", y, av_tail)
             for ci, sl in enumerate(slices):
                 side.wait_event(evs[ci])
                 lib.queued_wait_notify(my_ready[ci])
@@ -514,8 +521,14 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None):
                     hs,
                     ss,
                 )
+                if strassen_state is not None and ci < last:
+                    post_cb("chunk", strassen_state, y, sl.stop, av_tail)
             lib.queued_record_notify(peer_ctx.peer_done[bi])
+            if strassen_state is not None:
+                post_cb("chunk", strassen_state, y, n, av_tail)
             ev_done.record(side)
+        if strassen_state is not None:
+            y._h3_strassen_state = strassen_state
         peer_ctx.used[bi] = True
     except BaseException:
         side.synchronize()
@@ -658,7 +671,7 @@ def enable_overlap(pipeline, chunks):
                             pipeline._h3_peer_ctx = peer_ctx
                         if peer_ctx is not None and peer_ctx.can_run(
                                 args[0], args[1], args[2], args[3], args[4], args[5]):
-                            pair = project_gated_peer(x, layer.weight, args, ctx[2], peer_ctx, mm_fn=mm_fn)
+                            pair = project_gated_peer(x, layer.weight, args, ctx[2], peer_ctx, mm_fn=mm_fn, post_cb=(ctx[3] if len(ctx) > 3 else None))
                             if (name, len(x), "peer_hbm") not in seen:
                                 sls, av_m, av_t = peer_hbm_plan(len(x), is_fc2=is_fc2, full_aiv=peer_ctx.full_aiv)
                                 print(f"[H3] peer_hbm_overlap {name} chunks={len(sls)} rows={len(x)} "

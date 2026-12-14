@@ -82,7 +82,7 @@ def test_tail_padding_and_scratch_reuse():
         z = torch.randn(n, 2, 1, 4, 4)
 
         def fn(x):
-            if 17 <= n < 32 and n % 4 != 0:
+            if 17 <= n < 32:
                 assert x.shape[0] == 32 and not x[n:].count_nonzero()
                 buffers.append(x.data_ptr())
             else:

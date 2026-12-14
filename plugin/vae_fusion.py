@@ -156,7 +156,7 @@ def _matches(block):
 
 def _aligned_decode(owner, fn, z):
     n = z.shape[0]
-    if not (17 <= n < 32 and n % 4 != 0):
+    if not (17 <= n < 32):
         return fn(z)
     # Each stream reuses its own scratch, in decoder submission order.
     stream = torch.npu.current_stream().npu_stream if z.device.type == "npu" else None
@@ -241,7 +241,7 @@ def install_vae_fusion(vae):
         if not args:
             return
         x = args[0]
-        tail = _batches() == _FULL_BATCHES and x.ndim == 4 and 17 <= x.shape[0] < 32 and x.shape[0] % 4 != 0
+        tail = _batches() == _FULL_BATCHES and x.ndim == 4 and 17 <= x.shape[0] < 32
         if (torch.is_grad_enabled() or x.ndim != 4 or (x.shape[0] not in _batches() and not tail)
                 or x.shape[1:] != (24, 16, 16) or x.device.type != "npu" or x.dtype != torch.bfloat16):
             return

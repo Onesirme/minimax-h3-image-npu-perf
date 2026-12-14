@@ -1,4 +1,4 @@
-"""Opt-in BF16 CATLASS FC1. Only the launcher builds the two shared objects."""
+"""Opt-in BF16 CATLASS FC1 (standard & Strassen-Winograd). Only the launcher builds the shared objects."""
 import fcntl
 import hashlib
 import importlib.util
@@ -11,7 +11,9 @@ import tempfile
 
 _lib = None
 _seen = set()
+_strassen_ws = {}
 FLAG = 'H3_CATLASS_FC1_SWIGLU'
+STRASSEN_FLAG = 'H3_STRASSEN_FC1'
 
 
 def load(build=False):
@@ -71,6 +73,79 @@ def unpack(w):
             .contiguous().view(n1*16, k1*16))
 
 
+def pack_nz(w):
+    n, k = w.shape
+    return w.view(n // 16, 16, k // 16, 16).permute(2, 0, 1, 3).contiguous()
+
+
+def unpack_nz(w):
+    k1, n1 = w.shape[:2]
+    return w.permute(1, 2, 0, 3).contiguous().view(n1 * 16, k1 * 16)
+
+
+def pack_strassen(w):
+    """Exact lossless 4-quadrant nZ permutation of (14336, 5376): [b0, b1, b2, b3]."""
+    import torch
+    hn, hk = 7168, 2688
+    return torch.stack((
+        pack_nz(w[:hn, :hk]),
+        pack_nz(w[hn:, :hk]),
+        pack_nz(w[:hn, hk:]),
+        pack_nz(w[hn:, hk:]),
+    ), dim=0).contiguous()
+
+
+def unpack_strassen(wq):
+    """Exact inverse of pack_strassen -> (14336, 5376)."""
+    import torch
+    b0, b1, b2, b3 = (unpack_nz(wq[i]) for i in range(4))
+    return torch.cat((torch.cat((b0, b2), dim=1), torch.cat((b1, b3), dim=1)), dim=0).contiguous()
+
+
+def _get_strassen_ws(device, dtype, cores, need_hm):
+    import torch
+    ws = _strassen_ws.get(device)
+    if ws is None:
+        cap_hm = max(25344, ((need_hm + 127) // 128) * 128)
+        ws = dict(
+            ws_b=torch.empty((4, 168, 448, 16, 16), dtype=dtype, device=device),
+            ws_a=torch.empty((4, cap_hm, 2688), dtype=dtype, device=device),
+            ws_tile=torch.empty((cores, 2, 128, 256), dtype=dtype, device=device),
+            c_save=torch.empty((cores, 2, 64, 256), dtype=dtype, device=device),
+            cap_hm=cap_hm,
+        )
+        _strassen_ws[device] = ws
+    elif need_hm > ws['cap_hm']:
+        cap_hm = ((need_hm + 127) // 128) * 128
+        ws['ws_a'] = torch.empty((4, cap_hm, 2688), dtype=dtype, device=device)
+        ws['cap_hm'] = cap_hm
+    return ws
+
+
+def _resolve_spans(rows):
+    """Return list of (start, end, hm, dst_off) per image with strict within-image isolation."""
+    try:
+        from image_wave import _layout
+        raw = (_layout.get() or {}).get(rows)
+    except Exception:
+        raw = None
+    if raw and 1 <= len(raw) <= 3:
+        out = []
+        dst = 0
+        for s, e, *_ in raw:
+            ln = e - s
+            if ln < 256:
+                return None
+            hm = (ln // 256) * 128
+            out.append((int(s), int(e), int(hm), int(dst)))
+            dst += hm
+        return out
+    if rows >= 16384:
+        hm = (rows // 256) * 128
+        return [(0, rows, hm, 0)]
+    return None
+
+
 def install(mlp):
     import torch
     import torch_npu
@@ -88,6 +163,117 @@ def install(mlp):
     if cores <= 0:
         return False
     raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
+
+    use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1' and hasattr(lib, 'strassen_fc1')
+    if use_strassen:
+        w.data = pack_strassen(raw)
+        full_aiv = lib.aiv() if hasattr(lib, 'aiv') else cores * 2
+
+        def strassen_prep(phase, *pargs):
+            if phase == 'init':
+                y, av_cores = pargs
+                spans = _resolve_spans(len(y))
+                if not spans or not y.is_contiguous() or y.dtype != w.dtype or y.device != w.device:
+                    return None
+                total_hm = sum(sp[2] for sp in spans)
+                ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
+                lib.strassen_bpre((w, ws['ws_b']), av_cores)
+                return dict(
+                    y_ptr=y.data_ptr(),
+                    y_len=len(y),
+                    spans=spans,
+                    launched=[False] * len(spans),
+                    ws=ws,
+                    total_hm=total_hm,
+                )
+            elif phase == 'chunk':
+                state, y, sl_stop, av_cores = pargs
+                if state is None:
+                    return
+                ws = state['ws']
+                for i, (s, e, hm, dst) in enumerate(state['spans']):
+                    if not state['launched'][i] and sl_stop >= s + 2 * hm:
+                        lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm, av_cores)
+                        state['launched'][i] = True
+
+        def project_strassen(x):
+            padded = getattr(x, '_h3_fc1_padded', None)
+            if padded is not None:
+                del x._h3_fc1_padded
+            state = getattr(x, '_h3_strassen_state', None)
+            if state is not None:
+                del x._h3_strassen_state
+            if (x.ndim != 2 or x.shape[1] != 5376 or x.dtype != w.dtype or x.device != w.device
+                    or not x.is_contiguous() or len(x) <= 0 or len(x) > 98304):
+                return mlp.act_fn(torch.mm(x, unpack_strassen(w).t()))
+            if len(x) < 16384:
+                ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
+                y = x.new_empty((len(x), 7168))
+                lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
+                return y
+            spans = None
+            if (state is not None and state['y_ptr'] == x.data_ptr()
+                    and state['y_len'] == len(x) and all(state['launched'])):
+                spans = state['spans']
+                ws = state['ws']
+            else:
+                spans = _resolve_spans(len(x))
+                if not spans:
+                    ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
+                    y = x.new_empty((len(x), 7168))
+                    lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
+                    return y
+                total_hm = sum(sp[2] for sp in spans)
+                ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
+                lib.strassen_bpre((w, ws['ws_b']), full_aiv)
+                for s, e, hm, dst in spans:
+                    lib.strassen_apre((x, ws['ws_a']), ws['cap_hm'], s, dst, hm, full_aiv)
+            key = ('strassen', len(x), len(spans), state is not None)
+            if key not in _seen:
+                print(f'[H3] Strassen-Winograd FC1+SwiGLU active rows={len(x)} imgs={len(spans)} '
+                      f'overlap={state is not None} cores={cores}', flush=True)
+                _seen.add(key)
+            y = x.new_empty((len(x), 7168))
+            sp_args = [0, 0, 0, 0, 0, 0]
+            tails = []
+            for idx, (s, e, hm, dst) in enumerate(spans):
+                sp_args[2 * idx] = s
+                sp_args[2 * idx + 1] = hm
+                t0 = s + 2 * hm
+                if t0 < e:
+                    tails.append((t0, e))
+            lib.strassen_fc1(
+                (x, ws['ws_a'], w, ws['ws_b'], y, ws['ws_tile'], ws['c_save']),
+                ws['cap_hm'],
+                sp_args[0], sp_args[1], sp_args[2], sp_args[3], sp_args[4], sp_args[5],
+                0,
+            )
+            if tails:
+                if len(tails) == 1:
+                    t0, t1 = tails[0]
+                    xt = x[t0:t1].contiguous()
+                    yt = x.new_empty((t1 - t0, 7168))
+                    lib.fc1_tail((xt, w, yt, ws['ws_tile']), len(xt), 0)
+                    y[t0:t1].copy_(yt)
+                else:
+                    xt = torch.cat([x[t0:t1] for t0, t1 in tails], dim=0).contiguous()
+                    yt = x.new_empty((len(xt), 7168))
+                    lib.fc1_tail((xt, w, yt, ws['ws_tile']), len(xt), 0)
+                    off = 0
+                    for t0, t1 in tails:
+                        ln = t1 - t0
+                        y[t0:t1].copy_(yt[off:off + ln])
+                        off += ln
+            return y
+
+        def forward(x):
+            return mlp.fc2(project_strassen(x))[0]
+
+        mlp._h3_fc1 = project_strassen
+        mlp._h3_strassen_prep = strassen_prep
+        mlp.forward = forward
+        return True
+
     w.data = pack(raw)
 
     def project(x):
@@ -116,18 +302,6 @@ def install(mlp):
     mlp._h3_fc1 = project
     mlp.forward = forward
     return True
-
-
-
-
-def pack_nz(w):
-    n, k = w.shape
-    return w.view(n // 16, 16, k // 16, 16).permute(2, 0, 1, 3).contiguous()
-
-
-def unpack_nz(w):
-    k1, n1 = w.shape[:2]
-    return w.permute(1, 2, 0, 3).contiguous().view(n1 * 16, k1 * 16)
 
 
 def install_mm(layer):
