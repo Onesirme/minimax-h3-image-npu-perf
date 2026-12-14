@@ -6,6 +6,7 @@ import hashlib
 import mmap
 import subprocess
 import tempfile
+from queue import LifoQueue
 import uuid
 import os
 from pathlib import Path
@@ -88,12 +89,18 @@ def _library():
         if not target.exists():
             with tempfile.TemporaryDirectory(dir=cache) as d:
                 so = Path(d)/'pack.so'
-                subprocess.run(['gcc','-O3','-shared','-fPIC',str(src),'-lz','-o',str(so)],
+                subprocess.run(['gcc','-O3','-march=native','-shared','-fPIC',str(src),'-ldl','-o',str(so)],
                                capture_output=True, check=True)
                 so.replace(target)
-        fn = ctypes.CDLL(str(target)).pack_rgb
+        lib = ctypes.CDLL(str(target))
+        if not lib.png_ready():
+            return None
+        fn = lib.pack_rgb
         fn.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
         fn.restype = None
+        fn.stored = lib.pack_png_stored
+        fn.stored.argtypes = fn.argtypes
+        fn.stored.restype = None
         return fn
     except (OSError, AttributeError, subprocess.SubprocessError):
         return None
@@ -113,6 +120,41 @@ def fused(rgb):
     output = bytearray(4*((size+2)//3))
     fn(rgb.ctypes.data,w,h,ctypes.addressof(ctypes.c_char.from_buffer(output)))
     return output.decode('ascii')
+
+
+@lru_cache(maxsize=2)
+def _png_buffer(h, w):
+    raw = h * (3*w + 1)
+    size = raw + 5*((raw + 65534)//65535) + 63
+    if size > 0x7fffffff:
+        raise ValueError("image exceeds single IDAT limit")
+    pool = LifoQueue(maxsize=2)
+    for _ in range(2):
+        buf = np.empty(size, dtype=np.uint8)
+        buf[::4096] = 0
+        pool.put(memoryview(buf))
+    return pool
+
+
+def encode_png(rgb):
+    """Hold the slot through Base64. Only the independent ASCII result escapes."""
+    if not _is_rgb(rgb):
+        raise ValueError("expected a nonempty HWC uint8 RGB array")
+    fn = _library() if rgb.flags.c_contiguous and os.getenv("H3_STORED_PNG", "1") == "1" else None
+    h, w, _ = rgb.shape
+    pool = _png_buffer(h, w) if fn is not None else None
+    png = pool.get() if pool is not None else direct_png(rgb)
+    try:
+        if fn is not None:
+            ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(png))
+            fn.stored(rgb.ctypes.data, w, h, ptr)
+        packed = perf_counter()
+        as_string = getattr(pybase64, "b64encode_as_string", None)
+        encoded = as_string(png) if as_string else pybase64.b64encode(png).decode("ascii")
+        return encoded, packed
+    finally:
+        if pool is not None:
+            pool.put(png)
 
 
 def _restore_rgb(key, shape):
@@ -177,6 +219,9 @@ def install(pipeline, server):
     if not callable(factory) or not callable(original) or getattr(factory, "_h3_direct_png", False):
         return
 
+    if os.getenv("H3_STORED_PNG", "1") == "1" and _library() is not None:
+        _png_buffer(4096, 4096)
+
     @wraps(factory)
     def post_factory(config):
         import torch
@@ -222,9 +267,7 @@ def install(pipeline, server):
                 if encoded is not None:
                     print(f'[H3] fused_png_base64_ms={(perf_counter()-start)*1000:.3f}', flush=True)
                     return encoded
-                png = direct_png(rgb)
-                packed = perf_counter()
-                encoded = pybase64.b64encode(png).decode("ascii")
+                encoded, packed = encode_png(rgb)
                 print(f"[H3] direct_png size={image.size} array={int(pixels is not None)} "
                       f"png_ms={(packed-start)*1000:.3f} base64_ms={(perf_counter()-packed)*1000:.3f}", flush=True)
                 return encoded

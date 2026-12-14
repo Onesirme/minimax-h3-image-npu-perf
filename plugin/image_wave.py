@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from functools import wraps
 import os
 import time
+import weakref
 
 import torch
 
@@ -188,7 +189,28 @@ def denoise_pair(pipeline, parsed, image):
     return rows
 
 
-def decode(pipeline, rows, p, image):
+_PINNED_RGB_POOL = [None] * 3
+
+
+def _pinned_rgb(shape, slot):
+    # A wave uses a different slot for each image. Keep an outstanding
+    # worker output alive on its own storage if IPC still holds the view.
+    entry = _PINNED_RGB_POOL[slot] if slot < len(_PINNED_RGB_POOL) else None
+    if entry is None or entry[0].shape != shape or entry[1]() is not None:
+        target = torch.empty(shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+        if not target.is_pinned():
+            raise RuntimeError("RGB D2H destination is not pinned")
+        if entry is None and slot < len(_PINNED_RGB_POOL):
+            print(f"[H3] RGB D2H slot={slot} pinned=True", flush=True)
+    else:
+        target = entry[0]
+    view = target.view_as(target)
+    if slot < len(_PINNED_RGB_POOL):
+        _PINNED_RGB_POOL[slot] = target, weakref.ref(view)
+    return view
+
+
+def decode(pipeline, rows, p, image, slot=0):
     image.check_request_cancellation()
     w, h = p["canvas"]
     latent = image.minimax_h3_unpatchify_video_tokens(
@@ -202,7 +224,7 @@ def decode(pipeline, rows, p, image):
         x = image.minimax_h3_resize_image_output(x, p["width"], p["height"])
     rgb = x.permute(0, 2, 3, 1).contiguous()
     if wave_p2p.get():
-        return torch.empty_like(rgb,device='cpu',pin_memory=True).copy_(rgb,non_blocking=True)
+        return _pinned_rgb(rgb.shape, slot).copy_(rgb, non_blocking=True)
     return rgb.cpu()
 
 
@@ -254,7 +276,8 @@ def register_pair():
         _tv0 = time.perf_counter() if _stv else 0.0
         token = wave_p2p.set(os.getenv('H3_VAE_P2P','1') == '1')
         try:
-            outputs = [image.DiffusionOutput(output=decode(self,r,p,image)) for r,p in zip(rows,parsed)]
+            outputs = [image.DiffusionOutput(output=decode(self, r, p, image, i))
+                       for i, (r, p) in enumerate(zip(rows, parsed))]
             if wave_p2p.get() and self._dit_rank == 0:
                 torch.npu.current_stream().synchronize()
         finally:
