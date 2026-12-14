@@ -1,5 +1,6 @@
 """Instance-local MiniMax H3 ViT decoder fusion for BF16 inference on Ascend."""
 import os
+from contextvars import ContextVar
 from functools import wraps
 
 import torch
@@ -10,6 +11,8 @@ EXACT_FULL32_SUFFIXES = ("x_embedder", "ff.w1", "proj_out")
 _BATCHES = (32,)
 _FULL_BATCHES = (8, 28, 29, 32)
 _EPS = 1e-5
+# Pass the next norm only within a single full-batch decoder invocation.
+_next_norm = ContextVar("vae_next_norm", default=None)
 
 try:
     import triton
@@ -99,15 +102,23 @@ def _whole(linear, x):
     return linear(x)
 
 
-def _attention(attn, x, rope, project):
+def _attention(attn, x, rope, project, ops=None, packed_qkv=None, defer_out=False):
     batch, seq, _ = x.shape
-    qkv = project(attn.to_qkv, x).view(batch, seq, 16, 192)
-    q, k, v = qkv.chunk(3, dim=-1)
-    oq = x.new_empty((batch, 16, seq, 64))
-    ok = torch.empty_like(oq)
-    _qk_bnsd[(batch * seq,)](q, k, rope[0], rope[1], oq, ok, seq, _EPS)
-    out = F.scaled_dot_product_attention(oq, ok, v.transpose(1, 2))
-    return project(attn.to_out, out.transpose(1, 2).reshape(batch, seq, 1024))
+    if packed_qkv is not None and x.is_contiguous():
+        oq, ok, ov = ops.qkv_pack(x, *packed_qkv, *rope)
+    else:
+        qkv = project(attn.to_qkv, x).view(batch, seq, 16, 192)
+        if ops is not None and qkv.is_contiguous():
+            oq, ok, ov = ops.pack(qkv, *rope)
+        else:
+            q, k, v = qkv.chunk(3, dim=-1)
+            oq = x.new_empty((batch, 16, seq, 64))
+            ok = torch.empty_like(oq)
+            _qk_bnsd[(batch * seq,)](q, k, rope[0], rope[1], oq, ok, seq, _EPS)
+            ov = v.transpose(1, 2)
+    out = F.scaled_dot_product_attention(oq, ok, ov)
+    out = out.transpose(1, 2).reshape(batch, seq, 1024)
+    return out.contiguous() if defer_out else project(attn.to_out, out)
 
 
 def _supported(x, rope):
@@ -119,7 +130,8 @@ def _supported(x, rope):
                                        and t.is_contiguous() for t in rope))
 
 
-def _install_block(block):
+def _install_block(block, *, ops=None, next_weight=None, packed_w1=None,
+                   packed_qkv=None, packed_out=None, packed_w2=None):
     native = block.forward
     project = _whole if _batches() == _FULL_BATCHES else _split8
     w1, w2 = block.norm1.weight, block.norm2.weight
@@ -132,15 +144,43 @@ def _install_block(block):
     def forward(x, rope):
         if not _supported(x, rope) or w1.device != x.device:
             return native(x, rope)
-        x = x + _attention(block.attn, _rms(x, w1), rope, project) * block.scale1
-        hidden = block.ff.w1(_rms(x, w2))
-        if x.device.type == "npu" and os.getenv("H3_VAE_SWIGLU", "1") == "1":
-            import torch_npu
-            hidden = torch_npu.npu_swiglu(hidden, -1)
+        pending = _next_norm.get()
+        fused = ops is not None and pending is not None
+        if fused and pending and pending[0] is x and pending[1] is w1:
+            norm = pending[2]
         else:
-            gate, up = hidden.chunk(2, dim=-1)
-            hidden = F.silu(gate).mul_(up)
-        return x + project(block.ff.w2, hidden) * block.scale2
+            norm = _rms(x, w1)
+        defer_out = fused and packed_out is not None
+        attn = _attention(block.attn, norm, rope, project, ops, packed_qkv, defer_out)
+        if defer_out:
+            x = ops.proj_scale(attn, *packed_out, x, block.scale1)
+            norm = ops.rms_only(x, w2)
+        elif fused:
+            x, norm = ops.residual_rms(x, attn, block.scale1, w2)
+        else:
+            x = x + attn * block.scale1
+            norm = _rms(x, w2)
+        if packed_w1 is not None and norm.is_contiguous():
+            hidden = ops.w1_swiglu(norm, *packed_w1)
+        else:
+            hidden = block.ff.w1(norm)
+            if x.device.type == "npu" and os.getenv("H3_VAE_SWIGLU", "1") == "1":
+                import torch_npu
+                hidden = torch_npu.npu_swiglu(hidden, -1)
+            else:
+                gate, up = hidden.chunk(2, dim=-1)
+                hidden = F.silu(gate).mul_(up)
+        if fused and packed_w2 is not None and hidden.is_contiguous():
+            x = ops.proj_scale(hidden, *packed_w2, x, block.scale2)
+            if next_weight is not None:
+                _next_norm.set((x, next_weight, ops.rms_only(x, next_weight)))
+            return x
+        delta = project(block.ff.w2, hidden)
+        if fused and next_weight is not None:
+            x, norm = ops.residual_rms(x, delta, block.scale2, next_weight)
+            _next_norm.set((x, next_weight, norm))
+            return x
+        return x + delta * block.scale2
 
     block._h3_fused_forward = forward
     block.forward = forward
@@ -186,7 +226,7 @@ def _graph_decode(native):
 
         stream = torch.npu.current_stream().npu_stream
         if state is None:
-            static_in = x.clone(memory_format=torch.contiguous_format)
+            static_in = torch.zeros_like(x, memory_format=torch.contiguous_format)
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
                 static_out = native(static_in)
@@ -196,8 +236,8 @@ def _graph_decode(native):
             owner, graph, static_in, static_out = state
             if owner != stream or x.device != static_in.device:
                 return native(x)
-            static_in.copy_(x)
-        # Capture only records the work. Replay also on the capture call.
+        # Capture with dummy zeros and supply the real tiles on every replay.
+        static_in.copy_(x)
         graph.replay()
         # Tile views survive subsequent launches of this same graph.
         return static_out.clone()
@@ -207,7 +247,15 @@ def _graph_decode(native):
 
 def _install_tail_padding(decoder):
     native = decoder.forward
-    decode = _graph_decode(native) if os.getenv("H3_VAE_GRAPH", "1") == "1" else native
+
+    def full_batch(x):
+        token = _next_norm.set(())
+        try:
+            return native(x)
+        finally:
+            _next_norm.reset(token)
+
+    decode = _graph_decode(full_batch) if os.getenv("H3_VAE_GRAPH", "1") == "1" else full_batch
 
     @wraps(native)
     def forward(x):
@@ -216,7 +264,7 @@ def _install_tail_padding(decoder):
                 or x.dtype != torch.bfloat16 or _batches() != _FULL_BATCHES):
             return native(x)
         if not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") != torch.bfloat16:
-            return _aligned_decode(decoder, native, x)
+            return _aligned_decode(decoder, full_batch, x)
         return _aligned_decode(decoder, decode, x)
 
     decoder._h3_fused_forward = forward
@@ -249,13 +297,64 @@ def install_vae_fusion(vae):
         if len(weights) != 98 or any(w.device != x.device or w.dtype != torch.bfloat16 for w in weights):
             return
         import torch_npu
+        fuse = (_batches() == _FULL_BATCHES and os.getenv("H3_VAE_RMS_NORM", "1") == "1"
+                and all(t.shape == (1024,) and t.device == x.device
+                        and t.dtype == torch.bfloat16 and t.is_contiguous()
+                        for b in blocks for t in (b.norm1.weight, b.norm2.weight, b.scale1, b.scale2)))
+        ops = None
+        if fuse:
+            from vae_ascendc import current_ops
+            ops = current_ops()
+        packed = {}
+        if (ops is not None and getattr(ops, "use_w1", False) and ops.cubes > 0
+                and os.getenv("H3_VAE_SWIGLU", "1") == "1"):
+            from vae_ascendc import pack_w1
+            for block in blocks:
+                linear = block.ff.w1
+                if (linear.weight.shape == (8192, 1024) and linear.bias is not None
+                        and linear.bias.shape == (8192,) and linear.bias.dtype == x.dtype):
+                    raw = linear.weight.detach()
+                    if torch_npu.get_npu_format(raw) == 29:
+                        raw = torch_npu.npu_format_cast(raw, 2)
+                    packed[block] = pack_w1(raw, linear.bias.detach())
+        qkv_weights = {}
+        if ops is not None and ops.cubes > 0 and ops.use_qkv:
+            from vae_ascendc import pack_qkv
+            for block in blocks:
+                layer = block.attn.to_qkv
+                if (layer.weight.shape != (3072, 1024) or layer.bias is None
+                        or layer.bias.shape != (3072,) or layer.bias.dtype != x.dtype):
+                    continue
+                raw = layer.weight.detach()
+                if torch_npu.get_npu_format(raw) == 29:
+                    raw = torch_npu.npu_format_cast(raw, 2)
+                qkv_weights[block] = pack_qkv(raw.contiguous(), layer.bias.detach())
+        projections = {}
+        if ops is not None and ops.cubes > 0 and (ops.use_out or ops.use_w2):
+            from catlass_fc1 import pack_nz
+            for block in blocks:
+                for layer, enabled, width in ((block.attn.to_out, ops.use_out, 1024),
+                                              (block.ff.w2, ops.use_w2, 4096)):
+                    if (not enabled or layer.weight.shape != (1024, width) or layer.bias is None
+                            or layer.bias.shape != (1024,) or layer.bias.dtype != x.dtype
+                            or layer.bias.device != x.device):
+                        continue
+                    raw = layer.weight.detach()
+                    if torch_npu.get_npu_format(raw) == 29:
+                        raw = torch_npu.npu_format_cast(raw, 2)
+                    projections[layer] = pack_nz(raw.contiguous()), layer.bias.detach().float().contiguous()
         for w in weights:
             if torch_npu.get_npu_format(w) != 29:
                 w.data = torch_npu.npu_format_cast(w.data, 29)
-        for block in blocks:
-            _install_block(block)
+        for i, block in enumerate(blocks):
+            next_weight = blocks[i + 1].norm1.weight if ops is not None and i + 1 < len(blocks) else None
+            _install_block(block, ops=ops, next_weight=next_weight, packed_w1=packed.get(block),
+                           packed_qkv=qkv_weights.get(block), packed_out=projections.get(block.attn.to_out),
+                           packed_w2=projections.get(block.ff.w2))
         handle.remove()
         module._h3_fusion_ready = True
+        status = f"active (cores={ops.cores})" if ops is not None else "inactive"
+        print(f"[H3] VAE AscendC VaeOps {status}", flush=True)
         mode = "full batch" if _batches() == _FULL_BATCHES else "split8 QKV/attn out/FF w2"
         print(f"[H3] VAE fusion installed: {len(blocks)} blocks, {len(weights)} NZ linears, {mode}", flush=True)
 

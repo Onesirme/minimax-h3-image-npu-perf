@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "kernel_operator.h"
 #include "acl/acl_rt.h"
 using namespace AscendC;
@@ -85,10 +86,13 @@ extern "C" __global__ __aicore__ void H3GateNorm5376(
 //   out (2 * 2*H*2)     = 43,008 B (O, Y)
 //   buf (2*H + 256) * 4 = 44,032 B (x[H], f[H], tmp[256])
 //   cache (4 * H * 2)   = 43,008 B (W, G, shift T, scale S in BF16)
-extern "C" __global__ __aicore__ void H3GateP2P5376(
+template<bool Fuse>
+__aicore__ inline void GatePeer(
     GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR peer, GM_ADDR w, GM_ADDR h, GM_ADDR s,
-    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss,
+    GM_ADDR y_base, GM_ADDR ws_a, int base, int cap,
+    int s0,int h0,int d0,int s1,int h1,int d1,int s2,int h2,int d2) {
+    GM(Y0,y_base,B); GM(WS,ws_a,B);
     GM(R,r,B); GM(G,g,B); GM(A,b,B); GM(P,peer,B); GM(L,w,B); GM(T,h,B); GM(S,s,B);
     GM(I,i,int32_t); GM(O,o,B); GM(Y,y,B);
     TPipe p;
@@ -146,11 +150,66 @@ extern "C" __global__ __aicore__ void H3GateP2P5376(
         F32(f,cw[3*H],H); Adds(f,f,1.f,H); Mul(x,x,f,H);
         F32(f,cw[2*H],H); Add(x,x,f,H);
         BF(z[H],x,H);
+        if constexpr (Fuse) {
+            const int gr=base+row;
+            int hm=0, dst=0;
+            if (gr>=s0+h0 && gr<s0+2*h0) { hm=h0; dst=d0+gr-s0-h0; }
+            else if (gr>=s1+h1 && gr<s1+2*h1) { hm=h1; dst=d1+gr-s1-h1; }
+            else if (gr>=s2+h2 && gr<s2+2*h2) { hm=h2; dst=d2+gr-s2-h2; }
+            if (hm) {
+                // Reuse x,f as four K-float slots. Read the rounded BF16 bottom row.
+                constexpr int K=H/2;
+                auto a2=x, st=x[K], top=x[2*K];
+                auto raw=buf.Get<B>();
+                auto first=raw[6*K], pair=raw[2*K];
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(first,Y0[(int64_t)(gr-hm)*H],H);
+                F32(a2,z[H],K); F32(st,z[H+K],K);
+                PipeBarrier<PIPE_ALL>();
+                F32(top,first,K);
+                Add(st,a2,st,K);
+                PipeBarrier<PIPE_V>();
+                BF(first,st,K);                 // S1
+                Sub(a2,top,a2,K);
+                Sub(st,st,top,K);
+                PipeBarrier<PIPE_V>();
+                F32(top,first[K],K);
+                PipeBarrier<PIPE_V>();
+                BF(first[K],st,K);              // S2
+                Sub(top,top,st,K);              // use unrounded S2
+                PipeBarrier<PIPE_V>();
+                BF(pair,a2,K); BF(pair[K],top,K);
+                PipeBarrier<PIPE_ALL>();
+                int64_t off0=(int64_t)dst*K, plane=(int64_t)cap*K;
+                DataCopy(WS[off0],first,K);
+                DataCopy(WS[off0+plane],first[K],K);
+                DataCopy(WS[off0+2*plane],pair,K);
+                DataCopy(WS[off0+3*plane],pair[K],K);
+                PipeBarrier<PIPE_ALL>();        // drain stores before reusing x,f
+            }
+        }
         in.FreeTensor(a); out.EnQue(z);
         auto res=out.DeQue<B>();
         DataCopy(O[off],res,H); DataCopy(Y[off],res[H],H);
         out.FreeTensor(res);
     }
+}
+
+extern "C" __global__ __aicore__ void H3GateP2P5376(
+    GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR peer, GM_ADDR w, GM_ADDR h, GM_ADDR s,
+    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GatePeer<false>(r,g,b,peer,w,h,s,i,o,y,rows,step,eps,gs,hs,ss,y,y,0,0,0,0,0,0,0,0,0,0,0);
+}
+
+extern "C" __global__ __aicore__ void H3GateP2P5376Strassen(
+    GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR peer, GM_ADDR w, GM_ADDR h, GM_ADDR s,
+    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss,
+    GM_ADDR y_base, GM_ADDR ws_a, int base, int cap,
+    int s0,int h0,int d0,int s1,int h1,int d1,int s2,int h2,int d2) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GatePeer<true>(r,g,b,peer,w,h,s,i,o,y,rows,step,eps,gs,hs,ss,
+                   y_base,ws_a,base,cap,s0,h0,d0,s1,h1,d1,s2,h2,d2);
 }
 
 extern "C" __global__ __aicore__ void H3LaserUnpack(GM_ADDR src, GM_ADDR dst,
@@ -330,6 +389,12 @@ extern "C" void gate_p2p(int n,void* stream,uint8_t*r,uint8_t*g,uint8_t*b,uint8_
     uint8_t*h,uint8_t*s,uint8_t*i,uint8_t*o,uint8_t*y,int rows,int step,float eps,int gs,int hs,int ss) {
     H3GateP2P5376 LAUNCH(n) (r,g,b,peer,w,h,s,i,o,y,rows,step,eps,gs,hs,ss);
 }
+extern "C" void gate_p2p_strassen(int n,void* stream,uint8_t*r,uint8_t*g,uint8_t*b,uint8_t*peer,
+    uint8_t*w,uint8_t*h,uint8_t*s,uint8_t*i,uint8_t*o,uint8_t*y,uint8_t*ws,
+    int rows,int step,float eps,int gs,int hs,int ss,const int* a) {
+    H3GateP2P5376Strassen LAUNCH(n) (r,g,b,peer,w,h,s,i,o,y+(int64_t)a[0]*H*2,
+        rows,step,eps,gs,hs,ss,y,ws,a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10]);
+}
 extern "C" void pack(int n,void* stream,uint8_t*x,uint8_t*qw,uint8_t*kw,uint8_t*t,
     uint8_t*q,uint8_t*k,uint8_t*v,int start,int count,int total,int used,int pad,float eps) {
     H3QkvNormRopeLaserPack LAUNCH(n) (x,qw,kw,t,q,k,v,start,count,total,used,pad,eps);
@@ -340,4 +405,102 @@ extern "C" void unpack(int n,void* stream,uint8_t*x,uint8_t*y,int total,int pad)
 
 extern "C" void peer_add_bf16(int cores,void* stream,uint8_t* loc,uint8_t* peer,uint8_t* out,int numel) {
     H3PeerAddBF16 LAUNCH(cores) (loc,peer,out,numel);
+}
+
+// First AdaLN uses a full-precision norm. At the output boundary both the
+// gated residual and normalized value must round to BF16 before modulation.
+template<bool Final>
+__global__ __aicore__ void H3BoundaryNorm(
+    GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR w, GM_ADDR shift, GM_ADDR scale,
+    GM_ADDR indices, GM_ADDR dst, int rows, int step, float eps, int gs, int ss, int ts) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(R,r,B); GM(G,g,B); GM(A,b,B); GM(Wt,w,B); GM(S,shift,B); GM(T,scale,B);
+    GM(I,indices,int32_t);
+    using Output = typename std::conditional<Final, float, B>::type;
+    GM(Y,dst,Output);
+    constexpr int Width = 8192;
+    TPipe p;
+    TQue<QuePosition::VECIN,2> in;
+    TQue<QuePosition::VECOUT,2> out;
+    TBuf<QuePosition::VECCALC> buf;
+    TBuf<QuePosition::VECIN> cache;
+    p.InitBuffer(in,2,(Final ? 2 : 1)*H*sizeof(B));
+    p.InitBuffer(out,2,H*sizeof(Output));
+    p.InitBuffer(buf,(H+Width+512)*sizeof(float));
+    p.InitBuffer(cache,4*H*sizeof(B));
+    auto x=buf.Get<float>(), f=x[H], tmp=f[Width];
+    auto params=cache.Get<B>();
+    auto vs=p.FetchEventID(HardEvent::V_S);
+    Duplicate(f[H],0.0f,Width-H);
+    DataCopy(params,Wt,H);
+    if constexpr (Final) {
+        // The final head has one timestep and one modality.
+        DataCopy(params[H],S,H);
+        DataCopy(params[2*H],T,H);
+    }
+    PipeBarrier<PIPE_ALL>();
+    int last=-1;
+    int stride=GetBlockNum();
+    for (int t=GetBlockIdx(); t<rows+stride; t+=stride) {
+        if (t<rows) {
+            auto a=in.AllocTensor<B>();
+            DataCopy(a,R[t*H],H);
+            if constexpr (Final) DataCopy(a[H],A[t*H],H);
+            in.EnQue(a);
+        }
+        int row=t-stride;
+        if (row<0) continue;
+        int cur=I.GetValue(row*step);
+        if (cur!=last) {
+            PipeBarrier<PIPE_ALL>();
+            if constexpr (Final) {
+                DataCopy(params[3*H],G[cur*gs],H);
+            } else {
+                DataCopy(params[H],S[cur*ss],H);
+                DataCopy(params[2*H],T[cur*ts],H);
+            }
+            PipeBarrier<PIPE_ALL>();
+            last=cur;
+        }
+        auto a=in.DeQue<B>();
+        auto z=out.AllocTensor<Output>();
+        if constexpr (Final) {
+            auto rounded=z.template ReinterpretCast<B>();
+            F32(x,params[3*H],H); F32(f,a[H],H);
+            Mul(x,x,f,H); F32(f,a,H); Add(x,x,f,H);
+            BF(rounded,x,H); F32(x,rounded,H);
+        } else {
+            F32(x,a,H);
+        }
+        in.FreeTensor(a);
+        Mul(f,x,x,H);
+        ReduceSum(tmp,f,tmp[8],Width);
+        SetFlag<HardEvent::V_S>(vs);
+        WaitFlag<HardEvent::V_S>(vs);
+        float inv=1.0f/sqrt(tmp.GetValue(0)*(1.0f/H)+eps);
+        Muls(x,x,inv,H);
+        F32(f,params,H); Mul(x,x,f,H);
+        if constexpr (Final) {
+            auto rounded=z.template ReinterpretCast<B>();
+            BF(rounded,x,H); F32(x,rounded,H);
+        }
+        F32(f,params[2*H],H); Adds(f,f,1.0f,H); Mul(x,x,f,H);
+        F32(f,params[H],H); Add(x,x,f,H);
+        if constexpr (Final) {
+            auto rounded=f.ReinterpretCast<B>();
+            BF(rounded,x,H); F32(z,rounded,H);
+        } else {
+            BF(z,x,H);
+        }
+        out.EnQue(z);
+        auto res=out.DeQue<Output>();
+        DataCopy(Y[row*H],res,H);
+        out.FreeTensor(res);
+    }
+}
+
+extern "C" void boundary_norm(int cores,void* stream,uint8_t* r,uint8_t* g,uint8_t* b,uint8_t* w,
+    uint8_t* s,uint8_t* t,uint8_t* i,uint8_t* y,int rows,int step,float eps,int gs,int ss,int ts,bool final) {
+    if (final) H3BoundaryNorm<true> LAUNCH(cores) (r,g,b,w,s,t,i,y,rows,step,eps,gs,ss,ts);
+    else H3BoundaryNorm<false> LAUNCH(cores) (r,g,b,w,s,t,i,y,rows,step,eps,gs,ss,ts);
 }

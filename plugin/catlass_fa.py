@@ -89,3 +89,49 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
         print(f"[H3] M12 FA active used={used} stride={stride_s} heads={heads} cores={cores} mode={mode}", flush=True)
         _seen.add((used, stride_s, mode))
     return True
+
+
+def run_bsnd_batch(groups, out_bsnd, requests):
+    """Write independent BNSD documents into successive BSND spans, including padding."""
+    import torch
+    if not groups or len(groups) != len(requests):
+        return False
+    lib = load()
+    if lib is None:
+        return False
+    dev = out_bsnd.device
+    heads = groups[0][0].shape[1]
+    if (out_bsnd.shape != (sum(r[0] for r in requests), heads, 128)
+            or out_bsnd.dtype != torch.bfloat16 or not out_bsnd.is_contiguous()):
+        return False
+    docs = []
+    offset = groups_3q = 0
+    for (q, k, v), (total, used, stride) in zip(groups, requests, strict=True):
+        if (not 0 < used <= total or used > stride or q.shape != (1, heads, stride, 128)
+                or k.shape != q.shape or v.shape != q.shape or q.dtype != torch.bfloat16
+                or k.dtype != q.dtype or v.dtype != torch.float16
+                or any(t.device != dev or not t.is_contiguous() for t in (q, k, v))):
+            return False
+        docs.append((q, k, v, out_bsnd[offset:offset + total], used, stride, total))
+        groups_3q += heads * ((used + 383) // 384)
+        offset += total
+    cores = lib.cores()
+    if (len(docs) == 1 or len(docs) > 4 or os.getenv("H3_M12_MODE", "35124") != "35124"
+            or any(not 512 < r[1] <= 32768 for r in requests)
+            or heads > 64 or groups_3q // cores + 3 > 512):
+        for q, k, v, y, used, _, total in docs:
+            if not run_bsnd(q, k, v, y[:used], used):
+                return False
+            if used < total:
+                y[used:].zero_()
+        return True
+    ws = _ws.get(dev)
+    need = cores * 4 * 3 * 128 * (4 * 512 + 4 * 128)
+    if ws is None or ws.numel() < need:
+        ws = torch.empty((need,), dtype=torch.uint8, device=dev)
+        _ws[dev] = ws
+    lib.launch_batch(tuple(docs), ws, heads)
+    if "batch" not in _seen:
+        print(f"[H3] M12 FA batch active docs={len(docs)} heads={heads} cores={cores}", flush=True)
+        _seen.add("batch")
+    return True

@@ -204,7 +204,9 @@ def install(server):
     pool = None
     if os.getenv("H3_ASYNC_POSTPROC") == "1":
         workers = _workers()
-        pace_s = int(os.getenv("H3_POSTPROC_PACE_MS", "1200")) / 1000 if workers == 1 else 0
+        # On one CPU, leave the next wave time to tokenize, generate noise
+        # and start DiT (325–348 ms from admission for two or three images).
+        pace_s = int(os.getenv("H3_POSTPROC_PACE_MS", "400")) / 1000 if workers == 1 else 0
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-post")
         print(f"[H3] async_postproc workers={workers}", flush=True)
 

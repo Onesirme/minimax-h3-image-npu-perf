@@ -227,10 +227,11 @@ __global__ __aicore__ void qkv_bpre_wino(GM_ADDR w_quads, GM_ADDR ws_b) {
     PipeBarrier<PIPE_ALL>();
 }
 
-// Per-image double-buffered ping-pong Winograd activation presum (strictly within [src_row, src_row + 2*hm)!)
+// Per-image double-buffered ping-pong Winograd activation presum (zero beyond src_row + total)
 // ws_a layout: 4 contiguous planes of [cap_hm, 2688] BF16 -> s1, s2, a02, a1s2
 __global__ __aicore__ void qkv_apre_wino_span(
-    GM_ADDR a_addr, GM_ADDR ws_a, uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm) {
+    GM_ADDR a_addr, GM_ADDR ws_a, uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm,
+    uint32_t row_begin, uint32_t row_count, uint32_t total) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     using namespace AscendC;
     Resource res;
@@ -250,7 +251,11 @@ __global__ __aicore__ void qkv_apre_wino_span(
     auto ft = res.ubBuf.GetBufferByByte<float>(86016 + 4 * STRIDE_F);
 
     uint32_t blk = GetBlockIdx(), nblk = GetBlockNum();
-    uint32_t n_iters = (hm > blk) ? ((hm - 1 - blk) / nblk + 1) : 0;
+    // Advance both origins together. Keep the original top-to-bottom stride.
+    const uint32_t end = src_row + total;
+    src_row += row_begin;
+    dst_row += row_begin;
+    uint32_t n_iters = row_count > blk ? (row_count - 1 - blk) / nblk + 1 : 0;
     if (n_iters == 0) return;
 
     SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
@@ -261,8 +266,10 @@ __global__ __aicore__ void qkv_apre_wino_span(
         WaitFlag<HardEvent::V_MTE2>(0);
         DataCopy(res.ubBuf.GetBufferByByte<B>(0), ga[top * FULL_K], HK);
         DataCopy(res.ubBuf.GetBufferByByte<B>(STRIDE_B), ga[top * FULL_K + HK], HK);
-        DataCopy(res.ubBuf.GetBufferByByte<B>(2 * STRIDE_B), ga[bot * FULL_K], HK);
-        DataCopy(res.ubBuf.GetBufferByByte<B>(3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+        if (bot < end) {
+            DataCopy(res.ubBuf.GetBufferByByte<B>(2 * STRIDE_B), ga[bot * FULL_K], HK);
+            DataCopy(res.ubBuf.GetBufferByByte<B>(3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+        }
         SetFlag<HardEvent::MTE2_V>(0);
     }
 
@@ -277,8 +284,10 @@ __global__ __aicore__ void qkv_apre_wino_span(
             WaitFlag<HardEvent::V_MTE2>(nx);
             DataCopy(res.ubBuf.GetBufferByByte<B>(base), ga[top * FULL_K], HK);
             DataCopy(res.ubBuf.GetBufferByByte<B>(base + STRIDE_B), ga[top * FULL_K + HK], HK);
-            DataCopy(res.ubBuf.GetBufferByByte<B>(base + 2 * STRIDE_B), ga[bot * FULL_K], HK);
-            DataCopy(res.ubBuf.GetBufferByByte<B>(base + 3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+            if (bot < end) {
+                DataCopy(res.ubBuf.GetBufferByByte<B>(base + 2 * STRIDE_B), ga[bot * FULL_K], HK);
+                DataCopy(res.ubBuf.GetBufferByByte<B>(base + 3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+            }
             SetFlag<HardEvent::MTE2_V>(nx);
         }
 
@@ -286,8 +295,13 @@ __global__ __aicore__ void qkv_apre_wino_span(
         uint32_t ib = sl * (4 * STRIDE_B);
         Cast(f0, res.ubBuf.GetBufferByByte<B>(ib), RoundMode::CAST_NONE, HK);
         Cast(f1, res.ubBuf.GetBufferByByte<B>(ib + STRIDE_B), RoundMode::CAST_NONE, HK);
-        Cast(f2, res.ubBuf.GetBufferByByte<B>(ib + 2 * STRIDE_B), RoundMode::CAST_NONE, HK);
-        Cast(f3, res.ubBuf.GetBufferByByte<B>(ib + 3 * STRIDE_B), RoundMode::CAST_NONE, HK);
+        if (src_row + lr + hm < end) {
+            Cast(f2, res.ubBuf.GetBufferByByte<B>(ib + 2 * STRIDE_B), RoundMode::CAST_NONE, HK);
+            Cast(f3, res.ubBuf.GetBufferByByte<B>(ib + 3 * STRIDE_B), RoundMode::CAST_NONE, HK);
+        } else {
+            Duplicate(f2, 0.0f, HK);
+            Duplicate(f3, 0.0f, HK);
+        }
         SetFlag<HardEvent::V_MTE2>(sl);
         PipeBarrier<PIPE_V>();
 
@@ -336,7 +350,9 @@ __aicore__ inline void pack_head(Resource& res, AscendC::LocalTensor<B> input,
     using namespace AscendC;
     constexpr int D=128, L=M0*D, Tile=16, Len=Tile*D, HalfTile=Tile*48;
     uint32_t limit = part == 0 ? span.total : span.used;
-    int live = row >= limit ? 0 : min(M0, limit-row);
+    uint32_t end = row < span.hm ? span.hm : span.pad;
+    uint32_t count = row < end ? min(M0, end-row) : 0;
+    int live = row >= limit ? 0 : min(count, limit-row);
     uint32_t offset = (span.base*28 + head*span.pad + row)*D;
     auto output = input;
     auto rope=res.ubBuf.GetBufferByByte<B>(163840);
@@ -369,7 +385,7 @@ __aicore__ inline void pack_head(Resource& res, AscendC::LocalTensor<B> input,
             }
         }
         PipeBarrier<PIPE_ALL>();
-        DataCopy(V[offset],output,L);
+        { if (count) DataCopy(V[offset],output,count*D); }
     } else {
         if(live) Cast(wt,weight,RoundMode::CAST_NONE,D);
         for(int j=0;j<live;j+=Tile) {
@@ -406,8 +422,20 @@ __aicore__ inline void pack_head(Resource& res, AscendC::LocalTensor<B> input,
             PipeBarrier<PIPE_V>();
         }
         PipeBarrier<PIPE_ALL>();
-        if(part==0) DataCopy(Q[offset],output,L);
-        else DataCopy(Kout[offset],output,L);
+        if(part==0) { if (count) DataCopy(Q[offset],output,count*D); }
+        else { if (count) DataCopy(Kout[offset],output,count*D); }
+    }
+    // The final lower tile owns any remaining padding for this head.
+    if (span.hm && row >= span.hm && row + M0 >= 2 * span.hm && row + M0 < span.pad) {
+        PipeBarrier<PIPE_ALL>();
+        Duplicate(output.ReinterpretCast<half>(),half(0),L);
+        PipeBarrier<PIPE_ALL>();
+        for (uint32_t r = row + M0; r < span.pad; r += M0) {
+            uint32_t at = offset + (r - row) * D, size = min(M0, span.pad - r) * D;
+            if (part == 0) DataCopy(Q[at],output,size);
+            else if (part == 1) DataCopy(Kout[at],output,size);
+            else DataCopy(V[at],output,size);
+        }
     }
     PipeBarrier<PIPE_ALL>();
 }
@@ -430,10 +458,15 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
     constexpr uint64_t QELEMS = 2688ULL * 5376ULL;
     constexpr uint32_t N_TILES_TOT = HN / N0;
     constexpr uint32_t N_TILES_BAND = (N_TILES_TOT + NBANDS - 1) / NBANDS;
+    uint32_t n0=a.total, n1=b.total, n2=c.total;
     uint32_t hm0=a.hm, hm1=b.hm, hm2=c.hm;
     uint32_t s0=a.src, s1=b.src, s2=c.src;
     uint32_t total_hm = hm0 + hm1 + hm2;
     if (total_hm == 0) return;
+    // Round only the scheduler grid. Activation planes remain compact.
+    const uint32_t grid0 = (hm0 + M0 - 1) / M0 * M0;
+    const uint32_t grid1 = (hm1 + M0 - 1) / M0 * M0;
+    const uint32_t grid_m = grid0 + grid1 + (hm2 + M0 - 1) / M0 * M0;
 
     Resource res;
     GlobalTensor<B> scratch;
@@ -447,7 +480,7 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
         if (nt0 >= N_TILES_TOT) break;
         uint32_t col0 = nt0 * N0;
         uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-        Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+        Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
         uint32_t cnt = sched.GetCoreLoops();
         for (uint32_t i = core; i < cnt; i += stride) total_steps += 7;
     }
@@ -481,16 +514,23 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
             if (nt0 >= N_TILES_TOT) break;
             uint32_t col0 = nt0 * N0;
             uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-            Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+            Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
             uint32_t cnt = sched.GetCoreLoops();
             for (uint32_t i = core; i < cnt; i += stride) {
                 auto coord = sched.GetBlockCoord(i);
                 auto shape = sched.GetActualBlockShape(coord);
-                uint32_t r_global = coord.m() * M0;
+                uint32_t tile_row = coord.m() * M0;
+                uint32_t r_global = tile_row < grid0 ? tile_row :
+                    (tile_row < grid0 + grid1 ? hm0 + (tile_row - grid0) :
+                     hm0 + hm1 + (tile_row - grid0 - grid1));
                 uint32_t img_start, img_hm, r_local;
                 if (r_global < hm0) { img_start = s0; img_hm = hm0; r_local = r_global; }
                 else if (r_global < hm0 + hm1) { img_start = s1; img_hm = hm1; r_local = r_global - hm0; }
                 else { img_start = s2; img_hm = hm2; r_local = r_global - hm0 - hm1; }
+                uint32_t img_n = r_global < hm0 ? n0 : (r_global < hm0 + hm1 ? n1 : n2);
+                uint32_t top_m = min(M0, img_hm - r_local);
+                uint32_t bot_m = img_n > img_hm + r_local ? min(M0, img_n - img_hm - r_local) : 0;
+                shape = GemmCoord{top_m, shape.n(), HK};
                 uint64_t raw_top = ((uint64_t)img_start + r_local) * FULL_K;
                 uint64_t raw_bot = raw_top + (uint64_t)img_hm * FULL_K;
                 uint64_t pre_off = (uint64_t)r_global * HK;
@@ -508,7 +548,13 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
                 EMIT_S(gs1, pre_off, la_pre, gb10);
                 EMIT_S(ga1s2, pre_off, la_pre, gb3);
                 EMIT_S(ga02, pre_off, la_pre, gb31);
-                EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                if (bot_m) {
+                    shape = GemmCoord{bot_m, shape.n(), HK};
+                    EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                } else {
+                    // For a fully virtual lower tile, its s1 plane is zero.
+                    EMIT_S(gs1, pre_off, la_pre, gs3b2);
+                }
                 #undef EMIT_S
             }
         }
@@ -526,11 +572,14 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
             if (nt0 >= N_TILES_TOT) break;
             uint32_t col0 = nt0 * N0;
             uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-            Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+            Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
             uint32_t cnt = sched.GetCoreLoops();
             for (uint32_t i = core; i < cnt; i += stride) {
                 auto coord = sched.GetBlockCoord(i);
-                uint32_t r_global = coord.m() * M0;
+                uint32_t tile_row = coord.m() * M0;
+                uint32_t r_global = tile_row < grid0 ? tile_row :
+                    (tile_row < grid0 + grid1 ? hm0 + (tile_row - grid0) :
+                     hm0 + hm1 + (tile_row - grid0 - grid1));
                 QkvSpan span = r_global < hm0 ? a : (r_global < hm0+hm1 ? b : c);
                 uint32_t top = r_global < hm0 ? r_global :
                     (r_global < hm0+hm1 ? r_global-hm0 : r_global-hm0-hm1);
@@ -683,9 +732,10 @@ extern "C" int r24_strassen_bpre(void* stream,uint8_t* w,uint8_t* ws,int cores) 
     return 0;
 }
 extern "C" int r24_strassen_apre(void* stream,uint8_t* x,uint8_t* ws,
-    uint32_t cap,uint32_t src,uint32_t dst,uint32_t hm,int cores) {
+    uint32_t cap,uint32_t src,uint32_t dst,uint32_t hm, int cores,
+    uint32_t row_begin, uint32_t row_count, uint32_t total) {
     if(cores<=0) cores=r24aiv();
-    qkv_apre_wino_span<<<cores,0,stream>>>(x,ws,cap,src,dst,hm);
+    qkv_apre_wino_span<<<cores,0,stream>>>(x,ws,cap,src,dst,hm,row_begin,row_count,total);
     return 0;
 }
 
@@ -703,7 +753,7 @@ extern "C" int r24_pack(void* stream,uint8_t** p,const int* meta,float eps,int f
     uint32_t src=0,base=0;
     for(int i=0;i<3;++i) {
         uint32_t n=meta[3+i], end=meta[i], used=meta[6+i];
-        uint32_t hm=mode==3 ? 0 : n/256*128;
+        uint32_t hm=mode==3 || n<256 ? 0 : (n+1)/2;
         spans[i]={src,base,end-base,n,used,hm};
         src+=n;
         base=end;
@@ -712,14 +762,15 @@ extern "C" int r24_pack(void* stream,uint8_t** p,const int* meta,float eps,int f
         #define SF(NB,SW) strassen_qkv_pack_spans<NB,SW><<<cores,0,stream>>>( \
             p[0],p[9],p[1],p[10],p[2],p[3],p[4],p[5],p[6],p[7],p[8], \
             cap,spans[0],spans[1],spans[2],eps,fp16)
-        if(nb==2 && sw==3) SF(2,3);
+        if(nb==1 && sw==6) SF(1,6);
+        else if(nb==2 && sw==3) SF(2,3);
         else if(nb==2 && sw==4) SF(2,4);
         else if(nb==3 && sw==3) SF(3,3);
         else SF(3,4);
         #undef SF
     } else {
         for(auto span : spans) {
-            if(span.pad>2*span.hm)
+            if(!span.hm && span.pad)
                 qkv_tail_pack_nz<<<cores,0,stream>>>(p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],
                                                    span,eps,fp16);
         }

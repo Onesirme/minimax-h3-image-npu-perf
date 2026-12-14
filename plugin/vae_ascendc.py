@@ -1,0 +1,159 @@
+"""Only the launcher builds the VAE extension. Workers load the published bundle."""
+import fcntl
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sysconfig
+import tempfile
+
+import torch
+
+
+def bundle():
+    here = Path(__file__).resolve().parent
+    root = Path(os.getenv("ASCEND_HOME_PATH") or "/usr/local/Ascend/cann-9.2.1").resolve()
+    torch_dir = Path(torch.__file__).parent
+    npu_dir = Path(importlib.util.find_spec("torch_npu").origin).parent
+    abi = (sysconfig.get_config_var("SOABI"), str(torch_dir), str(npu_dir),
+           (torch_dir / "lib/libtorch_cpu.so").stat().st_mtime_ns,
+           (npu_dir / "lib/libtorch_npu.so").stat().st_mtime_ns)
+    key = hashlib.sha256(repr(abi).encode())
+    key.update((root / "aarch64-linux/ascend_toolkit_install.info").read_bytes())
+    for name in ("vae_ops.cpp", "vae_w1_swiglu.cpp", "vae_fused_gemm.cpp", "vae_queue.cpp", "vae_build.sh"):
+        key.update((here / name).read_bytes())
+    cache = Path(os.getenv("H3_ASCENDC_CACHE") or "/tmp/h3_ascendc_cache")
+    return cache / ("vae_" + key.hexdigest()), root, torch_dir, npu_dir
+
+
+def load(build=False):
+    if os.getenv("H3_ASCENDC", "1") != "1":
+        return None
+    try:
+        directory = bundle()[0]
+        path = directory / "_h3_vae_ext.so"
+        if build and not path.is_file():
+            cache = directory.parent.resolve()
+            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with directory.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not path.is_file():
+                    script = Path(__file__).resolve().with_name("vae_build.sh")
+                    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                        subprocess.run(["bash", script], cwd=tmp, check=True, timeout=180,
+                                       env=dict(os.environ, H3_ASCENDC_CACHE=tmp, TMPDIR=tmp))
+                        os.replace(Path(tmp) / directory.name, directory)
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_h3_vae_ext", path)
+        lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lib)
+        return lib
+    except (ImportError, OSError, AttributeError, subprocess.SubprocessError) as exc:
+        if build:
+            print(f"[H3] VAE AscendC disabled: {exc}", flush=True)
+        return None
+
+
+def current_ops():
+    lib = load()
+    if lib is None:
+        return None
+    import torch_npu
+    dev = torch.npu.current_device()
+    limits = torch_npu.npu.get_device_limit(dev)
+    cores = min(int(lib.aiv()), int(limits["vector_core_num"]))
+    if cores <= 0:
+        return None
+    ops = VaeOps(lib, cores)
+    if "cube_core_num" in limits:
+        ops.cubes = min(cores // 2, int(lib.aic()), int(limits["cube_core_num"]))
+    return ops
+
+
+def pack_w1(weight, bias):
+    from catlass_fc1 import pack_nz
+    # Each 256-column Cube tile holds 128 gate and 128 up channels.
+    w = weight.reshape(2, 32, 128, 1024).transpose(0, 1).contiguous().view(8192, 1024)
+    b = bias.float().reshape(2, 32, 128).transpose(0, 1).contiguous().view(8192)
+    return pack_nz(w), b
+
+
+def unpack_w1(packed, bias):
+    from catlass_fc1 import unpack_nz
+    w = unpack_nz(packed).view(32, 2, 128, 1024).transpose(0, 1).contiguous()
+    b = bias.view(32, 2, 128).transpose(0, 1).contiguous()
+    return w.view(8192, 1024), b.view(8192).bfloat16()
+
+
+def pack_qkv(weight, bias):
+    from catlass_fc1 import pack_nz
+    # The source interleaves Q/K/V within each head.
+    weight = weight.reshape(16, 3, 64, 1024).transpose(0, 1).contiguous().view(3072, 1024)
+    bias = bias.reshape(16, 3, 64).transpose(0, 1).contiguous().view(3072)
+    return pack_nz(weight), bias.float().contiguous()
+
+
+class VaeOps:
+    def __init__(self, lib, cores):
+        self.lib = lib
+        self.cores = cores
+        self.cubes = cores // 2
+        self.use_w1 = os.getenv("H3_VAE_W1_SWIGLU", "1") == "1"
+        self._logged_w1 = False
+
+        self.use_qkv = os.getenv("H3_VAE_QKV_PACK_FUSED", "1") == "1"
+        self._logged_qkv = False
+        self.use_out = os.getenv("H3_VAE_OUT_RESSCALE", "1") == "1"
+        self.use_w2 = os.getenv("H3_VAE_W2_RESSCALE", "1") == "1"
+        self._logged_proj = set()
+
+    def proj_scale(self, a, packed, bias, x, scale):
+        result = torch.empty_like(x)
+        scratch = x.new_empty((self.cubes, 2, 128, 256))
+        self.lib.queued_proj_scale(self.cubes, (a, packed, bias, x, scale, result, scratch))
+        if a.size(-1) not in self._logged_proj:
+            name = "OUT" if a.size(-1) == 1024 else "W2"
+            print(f"[H3] VAE AscendC {name}+ResScale active (aic={self.cubes})", flush=True)
+            self._logged_proj.add(a.size(-1))
+        return result
+
+    def rms_only(self, x, weight):
+        norm = torch.empty_like(x)
+        self.lib.queued_rms_only(self.cores, (x, weight, norm))
+        return norm
+
+    def qkv_pack(self, x, packed, bias, cos, sin, variant=0):
+        out = tuple(x.new_empty((x.size(0), 16, x.size(1), 64)) for _ in range(3))
+        scratch = x.new_empty((self.cubes, 2, 128, 128))
+        self.lib.queued_qkv(self.cubes, (x, packed, bias, cos, sin, *out, scratch), variant)
+        if not self._logged_qkv:
+            print(f"[H3] VAE AscendC QKV+Pack active (aic={self.cubes})", flush=True)
+            self._logged_qkv = True
+        return out
+
+    def w1_swiglu(self, x, packed, bias, variant=0):
+        result = x.new_empty((*x.shape[:-1], 4096))
+        scratch = x.new_empty((self.cubes, 2, 128, 256))
+        self.lib.queued_w1(self.cubes, (x, packed, bias, result, scratch), variant)
+        if not self._logged_w1:
+            print(f"[H3] VAE AscendC W1+SwiGLU active (aic={self.cubes})", flush=True)
+            self._logged_w1 = True
+        return result
+
+    def pack(self, qkv, cos, sin):
+        batch, seq = qkv.shape[:2]
+        outputs = tuple(qkv.new_empty((batch, 16, seq, 64)) for _ in range(3))
+        self.lib.queued_pack(self.cores, (qkv, cos, sin, *outputs))
+        return outputs
+
+    def residual_rms(self, x, delta, scale, weight):
+        outputs = (torch.empty_like(x), torch.empty_like(x))
+        self.lib.queued_rms(self.cores, (x, delta, scale, weight, *outputs))
+        return outputs
+
+
+if __name__ == "__main__":
+    for directory in (*bundle(), sysconfig.get_path("include")):
+        print(directory)

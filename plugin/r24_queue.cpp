@@ -37,7 +37,7 @@ static PyObject* cores(PyObject*,PyObject*) { return PyLong_FromLong(r24cores())
 extern "C" {
 int r24aiv();
 int r24_strassen_bpre(void*, uint8_t*, uint8_t*, int);
-int r24_strassen_apre(void*, uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t, int);
+int r24_strassen_apre(void*, uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t);
 int r24_pack(void*, uint8_t**, const int*, float, int, int, int, int, int, int);
 }
 
@@ -75,12 +75,20 @@ static PyObject* strassen_apre(PyObject*, PyObject* args) {
     PyObject* tensors;
     unsigned int cap_hm, src_row, dst_row, hm;
     int cores = 0;
-    if (!PyArg_ParseTuple(args, "OIIII|i", &tensors, &cap_hm, &src_row, &dst_row, &hm, &cores)) return nullptr;
+    unsigned int row_begin = 0, row_count = 0, total = 0;
+    if (!PyArg_ParseTuple(args, "OIIII|iIII", &tensors, &cap_hm, &src_row, &dst_row, &hm,
+                          &cores, &row_begin, &row_count, &total)) return nullptr;
+    if (!total) total = 2 * hm;
+    if (PyTuple_GET_SIZE(args) < 8) row_count = hm;
+    if (total < hm || total > 2 * hm || row_begin > hm || row_count > hm - row_begin || dst_row > cap_hm || hm > cap_hm - dst_row) {
+        PyErr_SetString(PyExc_ValueError, "invalid Strassen row range");
+        return nullptr;
+    }
     std::array<uint8_t*, 2> p;
     if (!unpack_ptrs(tensors, p)) return nullptr;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    at_npu::native::OpCommand::RunOpApi("R24StrassenAPre", [p, stream, cap_hm, src_row, dst_row, hm, cores]() -> int {
-        return r24_strassen_apre(stream, p[0], p[1], cap_hm, src_row, dst_row, hm, cores);
+    at_npu::native::OpCommand::RunOpApi("R24StrassenAPre", [p, stream, cap_hm, src_row, dst_row, hm, cores, row_begin, row_count, total]() -> int {
+        return r24_strassen_apre(stream, p[0], p[1], cap_hm, src_row, dst_row, hm, cores, row_begin, row_count, total);
     });
     Py_RETURN_NONE;
 }
@@ -93,7 +101,9 @@ static PyObject* pack(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "OOfiiiiii", &tensors, &dims, &eps, &fp16, &cap, &cores,
                           &nb, &sw, &mode)) return nullptr;
     if (!PyTuple_Check(dims) || PyTuple_GET_SIZE(dims)!=9 || mode<0 || mode>3 ||
-        (nb!=2 && nb!=3) || (sw!=3 && sw!=4) || cores<0 || cores>r24cores())
+        cores<0 || cores>r24cores() ||
+        (!(nb==1 && sw==6 && cores>0 && cores<=20) &&
+         ((nb!=2 && nb!=3) || (sw!=3 && sw!=4))))
         return PyErr_Format(PyExc_ValueError, "invalid QKV launch dimensions");
     std::array<uint8_t*,11> p;
     if (!unpack_ptrs(tensors, p)) return nullptr;
@@ -109,7 +119,7 @@ static PyObject* pack(PyObject*, PyObject* args) {
         if (meta[i]%128 || meta[i]-base<meta[i+3] || meta[i+6]>meta[i+3])
             return PyErr_Format(PyExc_ValueError, "invalid span");
         base=meta[i];
-        hm+=meta[i+3]/256*128;
+        if (meta[i+3]>=256) hm+=(meta[i+3]+1)/2;
     }
     if (mode==1 && hm>cap) return PyErr_Format(PyExc_ValueError, "short activation workspace");
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
@@ -130,4 +140,12 @@ static PyMethodDef methods[] = {
     {}
 };
 static PyModuleDef mod = {PyModuleDef_HEAD_INIT,"_r24",nullptr,-1,methods};
-PyMODINIT_FUNC PyInit__r24() { return PyModule_Create(&mod); }
+PyMODINIT_FUNC PyInit__r24() {
+    auto module = PyModule_Create(&mod);
+    if (!module) return nullptr;
+    if (PyModule_AddIntConstant(module, "STRASSEN_HALF_ALIGN", 1) < 0) {
+        Py_DECREF(module);
+        return nullptr;
+    }
+    return module;
+}

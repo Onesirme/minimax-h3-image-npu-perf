@@ -114,33 +114,35 @@ def _get_strassen_ws(device, dtype, cores, need_hm):
     return ws
 
 
-def _spans(totals):
+def _spans(totals, bounded=False):
     src = dst = 0
     spans = []
     for total in totals:
-        hm = total // 256 * 128
+        hm = (total + 1) // 2 if bounded and total >= 256 else total // 256 * 128
         spans.append((src, src + total, hm, dst))
         src += total
         dst += hm
     return spans
 
 
-def _prep_spans(rows):
+def _prep_spans(rows, bounded=False):
     wave = sys.modules.get('image_wave')
     layout = getattr(wave, '_layout', None)
     raw = (layout.get() or {}).get(rows) if layout is not None else None
     if raw is None:
-        return _spans([rows]) if 16384 <= rows < 32768 else None
+        return _spans([rows], bounded) if 16384 <= rows < 32768 else None
     if not 1 <= len(raw) <= 3:
         return None
-    spans = _spans([e-s for s, e, *_ in raw])
+    spans = _spans([e-s for s, e, *_ in raw], bounded)
     if spans[-1][1] != rows or any((s, e) != sp[:2] or e <= s
                                    for (s, e, *_), sp in zip(raw, spans)):
         return None
     return spans
 
 
-def _schedule(cores):
+def _schedule(cores, images=1):
+    if cores <= 20 and images in (2, 3):
+        return (1, 6)
     return (3, 4) if cores <= 20 else (2, 3)
 
 
@@ -161,6 +163,8 @@ def install(attn):
     cores = lib.cores()
     if cores <= 0:
         return False
+    # Older queue modules only accept complete 128-row half tiles.
+    bounded = getattr(lib, 'STRASSEN_HALF_ALIGN', None) == 1
     raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
     use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1'
     w.data = pack_strassen(raw) if use_strassen else pack(raw)
@@ -171,26 +175,30 @@ def install(attn):
             if (y.ndim != 2 or y.shape[1] != 5376 or not 0 < len(y) <= 98304
                     or not y.is_contiguous() or y.dtype != w.dtype or y.device != w.device):
                 return None
-            spans = _prep_spans(len(y))
+            spans = _prep_spans(len(y), bounded)
             if not spans or not any(sp[2] for sp in spans):
                 return None
             total_hm = sum(sp[2] for sp in spans)
             ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
             lib.strassen_bpre((w, ws['ws_b']), av_cores)
             return dict(y_ptr=y.data_ptr(), y_len=len(y), spans=spans, ws=ws,
-                        total_hm=total_hm, launched=[not sp[2] for sp in spans])
+                        total_hm=total_hm, r_done=[0] * len(spans), launched=[not sp[2] for sp in spans])
         if phase == 'chunk':
             state, y, sl_stop, av_cores = pargs
             if state is None or state['y_ptr'] != y.data_ptr() or state['y_len'] != len(y):
                 return
             ws = state['ws']
-            for i, (s, _, hm, dst) in enumerate(state['spans']):
-                if not state['launched'][i] and sl_stop >= s + 2 * hm:
-                    lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm, av_cores)
-                    state['launched'][i] = True
+            for i, (s, e, hm, dst) in enumerate(state['spans']):
+                done = state['r_done'][i]
+                ready = hm if sl_stop >= e else min(hm, max(0, sl_stop - s - hm))
+                if ready > done:
+                    lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm,
+                                      av_cores, done, ready - done, *((e - s,) if bounded else ()))
+                    state['r_done'][i] = ready
+                    state['launched'][i] = ready == hm
 
     def project_strassen(x, totals, tensors, meta, fp16):
-        spans = _spans(totals)
+        spans = _spans(totals, bounded)
         state = getattr(x, '_h3_strassen_state', None)
         if state is not None:
             del x._h3_strassen_state
@@ -202,12 +210,16 @@ def install(attn):
             state = None
             ws = _get_strassen_ws(w.device, w.dtype, cores, 0)
         args = (tensors + (ws['ws_tile'], ws['ws_a'], ws['ws_b']), meta,
-                attn.q_norm.variance_epsilon, fp16, ws['cap_hm'], cores, *_schedule(cores))
+                attn.q_norm.variance_epsilon, fp16, ws['cap_hm'], cores, *_schedule(cores, len(spans)))
         if state is None:
             return lib.pack(*args, 3)
         if total_hm:
             lib.pack(*args, 1)
-        if meta[2] > 2 * total_hm:
+            if 'strassen' not in _seen:
+                print(f'[H3] Strassen-Winograd QKV active imgs={len(spans)} cores={cores}', flush=True)
+                _seen.add('strassen')
+        need_tail = any(not sp[2] for sp in spans) if bounded else meta[2] > 2 * total_hm
+        if need_tail:
             lib.pack(*args, 2)
 
     if use_strassen:

@@ -174,10 +174,11 @@ __global__ __aicore__ void fc1_bpre_wino(GM_ADDR w_quads, GM_ADDR ws_b) {
     PipeBarrier<PIPE_ALL>();
 }
 
-// Per-image double-buffered ping-pong Winograd activation presum (strictly within [src_row, src_row + 2*hm)!)
+// Per-image double-buffered ping-pong Winograd activation presum (zero beyond src_row + total)
 // ws_a layout: 4 contiguous planes of [cap_hm, 2688] BF16 -> s1, s2, a02, a1s2
 __global__ __aicore__ void fc1_apre_wino_span(
-    GM_ADDR a_addr, GM_ADDR ws_a, uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm) {
+    GM_ADDR a_addr, GM_ADDR ws_a, uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm,
+    uint32_t row_begin, uint32_t row_count, uint32_t total) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     using namespace AscendC;
     Resource res;
@@ -197,7 +198,11 @@ __global__ __aicore__ void fc1_apre_wino_span(
     auto ft = res.ubBuf.GetBufferByByte<float>(86016 + 4 * STRIDE_F);
 
     uint32_t blk = GetBlockIdx(), nblk = GetBlockNum();
-    uint32_t n_iters = (hm > blk) ? ((hm - 1 - blk) / nblk + 1) : 0;
+    // Advance both origins together. Keep the original top-to-bottom stride.
+    const uint32_t end = src_row + total;
+    src_row += row_begin;
+    dst_row += row_begin;
+    uint32_t n_iters = row_count > blk ? (row_count - 1 - blk) / nblk + 1 : 0;
     if (n_iters == 0) return;
 
     SetFlag<HardEvent::MTE3_V>(0); SetFlag<HardEvent::MTE3_V>(1);
@@ -208,8 +213,10 @@ __global__ __aicore__ void fc1_apre_wino_span(
         WaitFlag<HardEvent::V_MTE2>(0);
         DataCopy(res.ubBuf.GetBufferByByte<B>(0), ga[top * FULL_K], HK);
         DataCopy(res.ubBuf.GetBufferByByte<B>(STRIDE_B), ga[top * FULL_K + HK], HK);
-        DataCopy(res.ubBuf.GetBufferByByte<B>(2 * STRIDE_B), ga[bot * FULL_K], HK);
-        DataCopy(res.ubBuf.GetBufferByByte<B>(3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+        if (bot < end) {
+            DataCopy(res.ubBuf.GetBufferByByte<B>(2 * STRIDE_B), ga[bot * FULL_K], HK);
+            DataCopy(res.ubBuf.GetBufferByByte<B>(3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+        }
         SetFlag<HardEvent::MTE2_V>(0);
     }
 
@@ -224,8 +231,10 @@ __global__ __aicore__ void fc1_apre_wino_span(
             WaitFlag<HardEvent::V_MTE2>(nx);
             DataCopy(res.ubBuf.GetBufferByByte<B>(base), ga[top * FULL_K], HK);
             DataCopy(res.ubBuf.GetBufferByByte<B>(base + STRIDE_B), ga[top * FULL_K + HK], HK);
-            DataCopy(res.ubBuf.GetBufferByByte<B>(base + 2 * STRIDE_B), ga[bot * FULL_K], HK);
-            DataCopy(res.ubBuf.GetBufferByByte<B>(base + 3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+            if (bot < end) {
+                DataCopy(res.ubBuf.GetBufferByByte<B>(base + 2 * STRIDE_B), ga[bot * FULL_K], HK);
+                DataCopy(res.ubBuf.GetBufferByByte<B>(base + 3 * STRIDE_B), ga[bot * FULL_K + HK], HK);
+            }
             SetFlag<HardEvent::MTE2_V>(nx);
         }
 
@@ -233,8 +242,13 @@ __global__ __aicore__ void fc1_apre_wino_span(
         uint32_t ib = sl * (4 * STRIDE_B);
         Cast(f0, res.ubBuf.GetBufferByByte<B>(ib), RoundMode::CAST_NONE, HK);
         Cast(f1, res.ubBuf.GetBufferByByte<B>(ib + STRIDE_B), RoundMode::CAST_NONE, HK);
-        Cast(f2, res.ubBuf.GetBufferByByte<B>(ib + 2 * STRIDE_B), RoundMode::CAST_NONE, HK);
-        Cast(f3, res.ubBuf.GetBufferByByte<B>(ib + 3 * STRIDE_B), RoundMode::CAST_NONE, HK);
+        if (src_row + lr + hm < end) {
+            Cast(f2, res.ubBuf.GetBufferByByte<B>(ib + 2 * STRIDE_B), RoundMode::CAST_NONE, HK);
+            Cast(f3, res.ubBuf.GetBufferByByte<B>(ib + 3 * STRIDE_B), RoundMode::CAST_NONE, HK);
+        } else {
+            Duplicate(f2, 0.0f, HK);
+            Duplicate(f3, 0.0f, HK);
+        }
         SetFlag<HardEvent::V_MTE2>(sl);
         PipeBarrier<PIPE_V>();
 
@@ -271,11 +285,11 @@ __global__ __aicore__ void fc1_apre_wino_span(
 }
 
 // Variable-Span SwiGLU-Fused N-Band L2-Pinned 2-Accumulator MIX_AIC_1_2 Strassen-Winograd FC1!
-template<uint32_t NBANDS, uint32_t SW>
+template<uint32_t NBANDS, uint32_t SW, bool FuseApre = false>
 __global__ __aicore__ void strassen_fc1_swiglu_spans(
     GM_ADDR a_raw, GM_ADDR ws_a, GM_ADDR w_quads, GM_ADDR ws_b,
-    GM_ADDR y_out, GM_ADDR ws, GM_ADDR c_save_gm,
-    uint32_t cap_hm, uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2) {
+    GM_ADDR y_out, GM_ADDR ws, GM_ADDR c_save_gm, GM_ADDR ws_a_fc2,
+    uint32_t cap_hm, uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, uint32_t n0, uint32_t n1, uint32_t n2) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace AscendC;
     using Row = layout::RowMajor;
@@ -291,6 +305,10 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
     constexpr uint32_t N_TILES_BAND = (N_TILES_TOT + NBANDS - 1) / NBANDS;
     uint32_t total_hm = hm0 + hm1 + hm2;
     if (total_hm == 0) return;
+    // Round only the scheduler grid. Activation planes remain compact.
+    const uint32_t grid0 = (hm0 + M0 - 1) / M0 * M0;
+    const uint32_t grid1 = (hm1 + M0 - 1) / M0 * M0;
+    const uint32_t grid_m = grid0 + grid1 + (hm2 + M0 - 1) / M0 * M0;
 
     Resource res;
     GlobalTensor<B> scratch;
@@ -304,7 +322,7 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
         if (nt0 >= N_TILES_TOT) break;
         uint32_t col0 = nt0 * N0;
         uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-        Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+        Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
         uint32_t cnt = sched.GetCoreLoops();
         for (uint32_t i = core; i < cnt; i += stride) total_steps += 7;
     }
@@ -338,16 +356,23 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
             if (nt0 >= N_TILES_TOT) break;
             uint32_t col0 = nt0 * N0;
             uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-            Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+            Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
             uint32_t cnt = sched.GetCoreLoops();
             for (uint32_t i = core; i < cnt; i += stride) {
                 auto coord = sched.GetBlockCoord(i);
                 auto shape = sched.GetActualBlockShape(coord);
-                uint32_t r_global = coord.m() * M0;
+                uint32_t tile_row = coord.m() * M0;
+                uint32_t r_global = tile_row < grid0 ? tile_row :
+                    (tile_row < grid0 + grid1 ? hm0 + (tile_row - grid0) :
+                     hm0 + hm1 + (tile_row - grid0 - grid1));
                 uint32_t img_start, img_hm, r_local;
                 if (r_global < hm0) { img_start = s0; img_hm = hm0; r_local = r_global; }
                 else if (r_global < hm0 + hm1) { img_start = s1; img_hm = hm1; r_local = r_global - hm0; }
                 else { img_start = s2; img_hm = hm2; r_local = r_global - hm0 - hm1; }
+                uint32_t img_n = r_global < hm0 ? n0 : (r_global < hm0 + hm1 ? n1 : n2);
+                uint32_t top_m = min(M0, img_hm - r_local);
+                uint32_t bot_m = img_n > img_hm + r_local ? min(M0, img_n - img_hm - r_local) : 0;
+                shape = GemmCoord{top_m, shape.n(), HK};
                 uint64_t raw_top = ((uint64_t)img_start + r_local) * FULL_K;
                 uint64_t raw_bot = raw_top + (uint64_t)img_hm * FULL_K;
                 uint64_t pre_off = (uint64_t)r_global * HK;
@@ -365,7 +390,13 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
                 EMIT_S(gs1, pre_off, la_pre, gb10);
                 EMIT_S(ga1s2, pre_off, la_pre, gb3);
                 EMIT_S(ga02, pre_off, la_pre, gb31);
-                EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                if (bot_m) {
+                    shape = GemmCoord{bot_m, shape.n(), HK};
+                    EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                } else {
+                    // For a fully virtual lower tile, its s1 plane is zero.
+                    EMIT_S(gs1, pre_off, la_pre, gs3b2);
+                }
                 #undef EMIT_S
             }
         }
@@ -392,15 +423,22 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
             if (nt0 >= N_TILES_TOT) break;
             uint32_t col0 = nt0 * N0;
             uint32_t band_n = min(HN - col0, N_TILES_BAND * N0);
-            Sched sched(GemmCoord{total_hm, band_n, HK}, MakeCoord(M0, N0));
+            Sched sched(GemmCoord{grid_m, band_n, HK}, MakeCoord(M0, N0));
             uint32_t cnt = sched.GetCoreLoops();
             for (uint32_t i = core; i < cnt; i += stride) {
                 auto coord = sched.GetBlockCoord(i);
-                uint32_t r_global = coord.m() * M0;
+                uint32_t tile_row = coord.m() * M0;
+                uint32_t r_global = tile_row < grid0 ? tile_row :
+                    (tile_row < grid0 + grid1 ? hm0 + (tile_row - grid0) :
+                     hm0 + hm1 + (tile_row - grid0 - grid1));
                 uint32_t img_start, img_hm, r_local;
                 if (r_global < hm0) { img_start = s0; img_hm = hm0; r_local = r_global; }
                 else if (r_global < hm0 + hm1) { img_start = s1; img_hm = hm1; r_local = r_global - hm0; }
                 else { img_start = s2; img_hm = hm2; r_local = r_global - hm0 - hm1; }
+                uint32_t img_n = r_global < hm0 ? n0 : (r_global < hm0 + hm1 ? n1 : n2);
+                uint32_t r = r_local + sub * R;
+                uint32_t nt = r < img_hm ? min(R, img_hm - r) : 0;
+                uint32_t nb_real = r + img_hm < img_n ? min(R, img_n - img_hm - r) : 0;
                 uint64_t top_row = (uint64_t)img_start + r_local + sub * R;
                 uint64_t bot_row = top_row + img_hm;
                 uint32_t col = col0 + coord.n() * N0;
@@ -464,9 +502,110 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
                     SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
                 }
                 SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-                DataCopy(gy[top_row * HN + col], recv, st_cfg);
+                st_cfg.blockCount = nt;
+                if (nt) DataCopy(gy[top_row * HN + col], recv, st_cfg);
                 SetFlag<HardEvent::MTE3_MTE2>(0); WaitFlag<HardEvent::MTE3_MTE2>(0);
 
+                if constexpr (FuseApre) {
+                    static_assert(NBANDS == 2 && N_TILES_BAND * N0 == HN / 2);
+                    // Keep the rounded top in recv. Compact the bottom up projection
+                    // into the consumed half of acc1 so both outputs fit in 192 KiB.
+                    auto up = res.ubBuf.GetBufferByByte<B>(65536);
+                    auto src = scratch[(2 * core + (step & 1)) * TileElems + sub * L];
+                    CrossCoreWaitFlag(0);
+                    for (uint32_t q = 0; q < L; q += LQ) {
+                        DataCopy(c0_b, src[q], LQ);
+                        SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
+                        Cast(q_gate, c0_b, RoundMode::CAST_NONE, LQ); PipeBarrier<PIPE_V>();
+                        Add(acc0[q], acc0[q], q_gate, LQ);
+                        Add(q_gate, acc1[q], q_gate, LQ); PipeBarrier<PIPE_V>();
+                        Cast(up[q], q_gate, RoundMode::CAST_RINT, LQ); PipeBarrier<PIPE_V>();
+                        SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+                    }
+                    if (step + 2 < total_steps) CrossCoreSetFlag<2, PIPE_MTE2>(1);
+                    ++step;
+                    CrossCoreWaitFlag(0);
+                    DataCopy(c0_b, scratch[(2 * core + (step & 1)) * TileElems + sub * L], L);
+                    SetFlag<HardEvent::MTE2_V>(0);
+                    if (step + 2 < total_steps) CrossCoreSetFlag<2, PIPE_MTE2>(1);
+                    WaitFlag<HardEvent::MTE2_V>(0);
+                    ++step;
+
+                    auto tmp = acc1[LH];
+                    auto u = acc1[LH + LQ];
+                    for (uint32_t q = 0; q < L; q += LQ) {
+                        auto gate = acc0[q];
+                        Cast(tmp, c0_b[q], RoundMode::CAST_NONE, LQ); PipeBarrier<PIPE_V>();
+                        Sub(gate, gate, tmp, LQ); PipeBarrier<PIPE_V>();
+                        Cast(u, up[q], RoundMode::CAST_NONE, LQ);
+                        Muls(tmp, gate, -1.0f, LQ); PipeBarrier<PIPE_V>();
+                        Exp(tmp, tmp, LQ); PipeBarrier<PIPE_V>();
+                        Adds(tmp, tmp, 1.0f, LQ); PipeBarrier<PIPE_V>();
+                        Div(gate, gate, tmp, LQ); PipeBarrier<PIPE_V>();
+                        Mul(gate, gate, u, LQ); PipeBarrier<PIPE_V>();
+                        Cast(c0_b[q], gate, RoundMode::CAST_RINT, LQ); PipeBarrier<PIPE_V>();
+                    }
+                    SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
+                    st_cfg.blockCount = nb_real;
+                    if (nb_real) DataCopy(gy[bot_row * HN + col], c0_b, st_cfg);
+                    SetFlag<HardEvent::MTE3_MTE2>(0); WaitFlag<HardEvent::MTE3_MTE2>(0);
+
+                    if (!nt) continue;
+                    if (nb_real < nt) {
+                        PipeBarrier<PIPE_ALL>();
+                        Duplicate(c0_b[nb_real * N0].ReinterpretCast<half>(), half(0), (nt - nb_real) * N0);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    constexpr uint32_t K2 = HN / 2;
+                    uint64_t plane = (uint64_t)total_hm * K2;
+                    uint64_t dst = (uint64_t)(r_global + sub * R) * K2 + coord.n() * N0;
+                    GlobalTensor<B> out;
+                    out.SetGlobalBuffer((__gm__ B*)ws_a_fc2);
+                    DataCopyParams store{uint16_t(nt), N0 / 16, 0, (K2 - N0) / 16};
+                    if (nb == 0) {
+                        Cast(acc0, recv, RoundMode::CAST_NONE, L);
+                        Cast(acc1, c0_b, RoundMode::CAST_NONE, L); PipeBarrier<PIPE_V>();
+                        Sub(acc0, acc0, acc1, L); PipeBarrier<PIPE_V>();
+                        Cast(recv, acc0, RoundMode::CAST_RINT, L);
+                        SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
+                        DataCopy(out[2 * plane + dst], recv, store);
+                    } else {
+                        // Equal-width bands have identical swizzle, core stride and sub.
+                        // Each AIV completed its own band's stores before these reads.
+                        auto left0 = res.ubBuf.GetBufferByByte<B>(0);
+                        auto left2 = res.ubBuf.GetBufferByByte<B>(32768);
+                        DataCopyParams load{uint16_t(nt), N0 / 16, (HN - N0) / 16, 0};
+                        SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
+                        DataCopy(left0, gy[top_row * HN + col - K2], load);
+                        load.blockCount = nb_real;
+                        if (nb_real) DataCopy(left2, gy[bot_row * HN + col - K2], load);
+                        SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
+                        if (nb_real < nt) {
+                            Duplicate(left2[nb_real * N0].ReinterpretCast<half>(), half(0), (nt - nb_real) * N0);
+                            PipeBarrier<PIPE_V>();
+                        }
+                        // Only the stores round s1 and s2. Their consumers use FP32.
+                        for (uint32_t h = 0; h < L; h += LH) {
+                            Cast(acc1, left2[h], RoundMode::CAST_NONE, LH);
+                            Cast(tmp, c0_b[h], RoundMode::CAST_NONE, LH); PipeBarrier<PIPE_V>();
+                            Add(acc1, acc1, tmp, LH); PipeBarrier<PIPE_V>();
+                            Cast(left2[h], acc1, RoundMode::CAST_RINT, LH);
+                            Cast(tmp, left0[h], RoundMode::CAST_NONE, LH); PipeBarrier<PIPE_V>();
+                            Sub(acc1, acc1, tmp, LH); PipeBarrier<PIPE_V>();
+                            Cast(left0[h], acc1, RoundMode::CAST_RINT, LH);
+                            Cast(tmp, recv[h], RoundMode::CAST_NONE, LH); PipeBarrier<PIPE_V>();
+                            Sub(tmp, tmp, acc1, LH); PipeBarrier<PIPE_V>();
+                            Cast(recv[h], tmp, RoundMode::CAST_RINT, LH); PipeBarrier<PIPE_V>();
+                        }
+                        SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
+                        DataCopy(out[dst], left2, store);
+                        DataCopy(out[plane + dst], left0, store);
+                        DataCopy(out[3 * plane + dst], recv, store);
+                    }
+                    SetFlag<HardEvent::MTE3_V>(0); WaitFlag<HardEvent::MTE3_V>(0);
+                    SetFlag<HardEvent::MTE3_MTE2>(0); WaitFlag<HardEvent::MTE3_MTE2>(0);
+                    continue;
+                }
                 LOAD_S();
                 for (int h = 0; h < 2; ++h) {
                     Cast(tmpf, recv[h * LH], RoundMode::CAST_NONE, LH); PipeBarrier<PIPE_V>();
@@ -499,7 +638,8 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
                     Cast(recv[h * LH], g_h, RoundMode::CAST_RINT, LH); PipeBarrier<PIPE_V>();
                 }
                 SetFlag<HardEvent::V_MTE3>(0); WaitFlag<HardEvent::V_MTE3>(0);
-                DataCopy(gy[bot_row * HN + col], recv, st_cfg);
+                st_cfg.blockCount = nb_real;
+                if (nb_real) DataCopy(gy[bot_row * HN + col], recv, st_cfg);
                 SetFlag<HardEvent::MTE3_MTE2>(0); WaitFlag<HardEvent::MTE3_MTE2>(0);
                 #undef LOAD_S
             }
@@ -657,19 +797,30 @@ extern "C" int m9_strassen_bpre(void* stream, uint8_t* w_quads, uint8_t* ws_b, i
     return 0;
 }
 extern "C" int m9_strassen_apre(void* stream, uint8_t* x, uint8_t* ws_a,
-                                uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm, int cores) {
+                                uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm, int cores,
+                                uint32_t row_begin, uint32_t row_count, uint32_t total) {
     if (cores <= 0) cores = m9aiv();
-    fc1_apre_wino_span<<<cores, 0, stream>>>(x, ws_a, cap_hm, src_row, dst_row, hm);
+    fc1_apre_wino_span<<<cores, 0, stream>>>(x, ws_a, cap_hm, src_row, dst_row, hm, row_begin, row_count, total);
     return 0;
 }
 extern "C" int m9_strassen_fc1(void* stream, uint8_t* x, uint8_t* ws_a, uint8_t* w_quads, uint8_t* ws_b,
                                uint8_t* y, uint8_t* ws, uint8_t* c_save, uint32_t cap_hm,
-                               uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores) {
+                               uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores, uint32_t n0, uint32_t n1, uint32_t n2) {
     if (cores <= 0) cores = m9cores();
     if (cores <= 20)
-        strassen_fc1_swiglu_spans<2, 6><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
+        strassen_fc1_swiglu_spans<2, 6><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, nullptr, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     else
-        strassen_fc1_swiglu_spans<2, 3><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
+        strassen_fc1_swiglu_spans<2, 3><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, nullptr, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
+    return 0;
+}
+extern "C" int m9_strassen_fc1_apre(void* stream, uint8_t* x, uint8_t* ws_a, uint8_t* w_quads, uint8_t* ws_b,
+                               uint8_t* y, uint8_t* ws, uint8_t* c_save, uint8_t* ws_a_fc2, uint32_t cap_hm,
+                               uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores, uint32_t n0, uint32_t n1, uint32_t n2) {
+    if (cores <= 0) cores = m9cores();
+    if (cores <= 20)
+        strassen_fc1_swiglu_spans<2, 6, true><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, ws_a_fc2, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
+    else
+        strassen_fc1_swiglu_spans<2, 3, true><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, ws_a_fc2, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     return 0;
 }
 extern "C" int m9_fc1_tail(void* stream, uint8_t* x, uint8_t* w_quads, uint8_t* y, uint8_t* ws, uint32_t m_rows, int cores) {

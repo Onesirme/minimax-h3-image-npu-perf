@@ -465,9 +465,19 @@ def p2p_overlap_cores(is_fc2=False, n=0):
     return max(1, min(full, target))
 
 
+def _fused_spans(state, slices):
+    if state is None:
+        return None
+    spans = state["spans"]
+    # All partner rows must already have been written by a previous side-stream launch.
+    if not 1 <= len(spans) <= 3 or max(sl.stop - sl.start for sl in slices) > min(
+            hm for _, _, hm, _ in spans):
+        return None
+    return tuple(v for s, _, hm, dst in spans for v in (s, hm, dst)) + (0, 0, 0) * (3 - len(spans))
+
+
 def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None):
     """Zero-copy Direct Peer-HBM overlap with CANN hardware cross-die notifies."""
-    r, g, w, shift, scale, idx, eps = args
     n = len(x)
     is_fc2 = x.shape[1] != 3584
     slices, av_mid, av_tail = peer_hbm_plan(n, is_fc2=is_fc2, full_aiv=peer_ctx.full_aiv)
@@ -481,12 +491,16 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
     my_ready = peer_ctx.my_ready[bi]
     peer_ready = peer_ctx.peer_ready[bi]
 
-    o = torch.empty_like(r)
-    # Only the output of the attention projection feeds FC1.
-    y = pad256.gate_output(r) if not is_fc2 and pad256.enabled(r) else torch.empty_like(r)
-    step_i = idx.element_size() // 4
-    gs, hs, ss = g.stride(0), shift.stride(0), scale.stride(0)
-    eps_f = float(eps)
+    if args is None:  # Last FC2 only needs the BF16 peer sum before indexed_gate.
+        o = x.new_empty((n, _PEER_COLS))
+    else:
+        r, g, w, shift, scale, idx, eps = args
+        o = torch.empty_like(r)
+        # Only the output of the attention projection feeds FC1.
+        y = pad256.gate_output(r) if not is_fc2 and pad256.enabled(r) else torch.empty_like(r)
+        step_i = idx.element_size() // 4
+        gs, hs, ss = g.stride(0), shift.stride(0), scale.stride(0)
+        eps_f = float(eps)
     last = len(slices) - 1
     main = torch.npu.current_stream()
     try:
@@ -502,27 +516,28 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
             lib.queued_record_notify(peer_ready[ci])
             evs[ci].record(main)
         strassen_state = None
+        # B2/B3 use the overlap AIV budget for B. Delay FC1 B until the first OUT gate.
+        bpre_av = av_mid if n > 20000 else av_tail
+        bpre_after = n > 20000 and not is_fc2
         with torch.npu.stream(side):
-            if post_cb is not None:
+            if post_cb is not None and not bpre_after:
                 side.wait_event(peer_ctx.ev_start)
-                strassen_state = post_cb("init", y, av_tail)
+                strassen_state = post_cb("init", y, bpre_av)
             for ci, sl in enumerate(slices):
                 side.wait_event(evs[ci])
                 lib.queued_wait_notify(my_ready[ci])
                 av = av_tail if ci == last else av_mid
-                lib.queued_gate_p2p_peer(
-                    av,
-                    (r[sl], g, loc[sl], w, shift, scale, idx[sl], o[sl], y[sl]),
-                    peer_ptr + sl.start * _PEER_COLS * 2,
-                    sl.stop - sl.start,
-                    step_i,
-                    eps_f,
-                    gs,
-                    hs,
-                    ss,
-                )
+                peer = peer_ptr + sl.start * _PEER_COLS * 2
+                rows = sl.stop - sl.start
+                if args is None:
+                    lib.queued_peer_add_bf16(av, (loc[sl], o[sl]), peer, rows * _PEER_COLS)
+                    continue
+                tensors = (r[sl], g, loc[sl], w, shift, scale, idx[sl], o[sl])
+                lib.queued_gate_p2p_peer(av, (*tensors, y[sl]), peer, rows, step_i, eps_f, gs, hs, ss)
+                if ci == 0 and post_cb is not None and bpre_after:
+                    strassen_state = post_cb("init", y, bpre_av)
                 if strassen_state is not None and ci < last:
-                    post_cb("chunk", strassen_state, y, sl.stop, av_tail)
+                    post_cb("chunk", strassen_state, y, sl.stop, av_tail if is_fc2 else av_mid)
             lib.queued_record_notify(peer_ctx.peer_done[bi])
             if strassen_state is not None:
                 post_cb("chunk", strassen_state, y, n, av_tail)
@@ -535,7 +550,7 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
         raise
     finally:
         main.wait_event(ev_done)
-    return o, y
+    return o if args is None else (o, y)
 
 
 def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None, mm_fn=None):
@@ -656,7 +671,10 @@ def enable_overlap(pipeline, chunks):
                 logged_chunks.add(actual)
             ctx = consumer.get() if gated else None
             if ctx is not None and ctx[0] is layer and w_shape == (5376, x.shape[1]):
-                args = ctx[1]()
+                if ctx[1] is None and is_fc2 and peer_ctx is not None and len(x) <= peer_ctx.max_rows:
+                    out = project_gated_peer(x, layer.weight, None, ctx[2], peer_ctx, mm_fn=mm_fn)
+                    return (out, None) if layer.return_bias else out
+                args = ctx[1]() if ctx[1] is not None else None
                 if args is not None and len(args[0]) == len(x):
                     if warm_gate and len(x) < 32768:
                         if warm_wave3_gate(args, chunks):

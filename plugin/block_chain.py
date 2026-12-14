@@ -64,6 +64,60 @@ def consume(module, layer, args, side, h, post_cb=None, **kwargs):
         consumer.reset(token)
 
 
+_logged_boundaries = set()
+
+
+class FinalResidual(tuple):
+    """Inputs to the last gated residual, consumed by the image head."""
+
+
+def _boundary(lib, x, norm, shift, scale, idx, gate=None, branch=None):
+    final = gate is not None
+    y = torch.empty_like(x, dtype=torch.float32 if final else x.dtype)
+    tensors = (x, gate if final else shift, branch if final else x, norm.weight,
+               shift, scale, idx, y)
+    cores = min(lib.aiv(), torch.npu.get_device_limit(x.device.index)["vector_core_num"])
+    lib.queued_boundary_norm(cores, tensors, norm.variance_epsilon, final)
+    if final not in _logged_boundaries:
+        stage = "final_norm/mod/PDD" if final else "AdaLN"
+        print(f"[H3] M44 {stage} active (aiv={cores})", flush=True)
+        _logged_boundaries.add(final)
+    return y
+
+
+def _install_head(model, ops):
+    head = getattr(model, "final_layer", None)
+    gather = getattr(model, "sp_gather", None)
+    if (head is None or type(gather).__name__ != "MiniMaxH3SPGather"
+            or getattr(gather, "_hook_registry", None) or gather._forward_hooks
+            or gather._forward_pre_hooks or head.audio_out is not None
+            or head.pdd_steps is not None or head.fused_pdd_heads is None
+            or head.norm.weight.shape != (5376,) or head.norm.weight.dtype != torch.bfloat16
+            or head.norm.weight.device.type != "npu" or not head.norm.weight.is_contiguous()):
+        return None
+    from ascendc_runtime import load
+    lib = load()
+    if not hasattr(lib, "queued_boundary_norm") or lib.aiv() <= 0:
+        return None
+    original = head.forward
+
+    @wraps(original)
+    def forward(x, *, t_emb, inverse_indices, pdd_step=None):
+        if isinstance(x, FinalResidual):
+            residual, gate, branch, idx = x
+            if (len(t_emb) == 1 and len(inverse_indices) == len(residual)
+                    and head.fused_pdd_heads is not None and pdd_step is not None):
+                shift, scale = head.adaln_proj(t_emb)
+                h = _boundary(lib, residual, head.norm, shift, scale, idx, gate, branch)
+                video = head._fused_pdd_project(h, "video_out", pdd_step)
+                return video, video.new_empty((len(video), 0))
+            x = ops.indexed_gate(*x)
+        return original(x, t_emb=t_emb, inverse_indices=inverse_indices, pdd_step=pdd_step)
+
+    head.forward = forward
+    return lib
+
+
 def install_chain(model, ops):
     # ControlNet adds its hints to individual block outputs and requires
     # materialized tensors. Never defer a residual on that path.
@@ -87,6 +141,7 @@ def install_chain(model, ops):
     overlap = gate_enabled()
     side = torch.npu.Stream() if overlap else None
 
+    boundary = _install_head(model, ops) if overlap else None
     half = None
 
     def wrap(block, last, index):
@@ -127,6 +182,9 @@ def install_chain(model, ops):
                 args = (n.weight, *params[:2], idx, n.variance_epsilon)
                 if isinstance(x, tuple):
                     x, h = gate_norm(*x, *args)
+                elif (boundary is not None and idx.is_contiguous()
+                      and gate_args(x, params[2], n, *params[:2], idx) is not None):
+                    h = _boundary(boundary, x, n, *params[:2], idx)
                 else:
                     h = ops.rms_norm_indexed_scale_shift(x, *args)
             _, _, gate, shift2, scale2, gate2 = params
@@ -143,7 +201,15 @@ def install_chain(model, ops):
             else:
                 x, h = gate_norm(x, gate, h, n.weight, shift2, scale2, idx, n.variance_epsilon)
             if last:
-                return ops.indexed_gate(x, gate2, block.mlp(h), idx)
+                fc2 = getattr(block.mlp, "fc2", None)
+                h = consume(block.mlp, fc2, None, side, h) if fc2 is not None else block.mlp(h)
+                if (boundary is not None and len(t_emb) == 1 and idx.is_contiguous()
+                        and attention.get("packed_total") == len(x)
+                        and attention.get("reference_kv_state") is None
+                        and gate_args(x, gate2, n, shift2, scale2, idx) is not None
+                        and can_gate(h) and h.shape == x.shape):
+                    return FinalResidual((x, gate2, h, idx))
+                return ops.indexed_gate(x, gate2, h, idx)
 
             # Evaluate only after fc2 has passed the TP projection guards.
             following = model.blocks[index + 1]

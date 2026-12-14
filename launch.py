@@ -191,6 +191,9 @@ def main():
         if os.environ["H3_ASCENDC"] == "1":
             from plugin.ascendc_runtime import load
             builders.append(load)
+            if os.environ["H3_VAE_FULL_BATCH"] == "1" and os.getenv("H3_VAE_RMS_NORM", "1") == "1":
+                from plugin.vae_ascendc import load as load_vae
+                builders.append(load_vae)
         if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1" or os.getenv("H3_CATLASS_OUT_FC2", "0") == "1":
             from plugin.catlass_fc1 import load as load_fc1
             builders.append(load_fc1)
@@ -201,19 +204,10 @@ def main():
             from plugin.catlass_fa import load as load_fa
             builders.append(load_fa)
         if len(builders) > 1:
-            try:
-                cpus = len(os.sched_getaffinity(0))
-            except AttributeError:
-                cpus = os.cpu_count() or 1
-            workers = max(1, min(len(builders), cpus))
-            if workers > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for fut in [pool.submit(fn, build=True) for fn in builders]:
-                        fut.result()
-            else:
-                for fn in builders:
-                    fn(build=True)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(builders)) as pool:
+                for fut in [pool.submit(fn, build=True) for fn in builders]:
+                    fut.result()
         elif builders:
             builders[0](build=True)
         os.execv(sys.executable, cmd)

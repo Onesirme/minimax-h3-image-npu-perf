@@ -41,10 +41,12 @@ def fuse_qkv_pack(attn, x, table, spans, scope):
     if offset != len(x):
         return None
     if os.getenv("H3_M12_FA") == "1":
-        from catlass_fa import load as load_m12, run_bsnd
+        from catlass_fa import load as load_m12, run_bsnd, run_bsnd_batch
         if load_m12() is not None:
             heads = attn._h3_qkv_pack(x, table, requests, v_fp16=2)
             out = x.new_empty((len(x), 28, 128))
+            if len(requests) > 1 and run_bsnd_batch(heads, out, requests):
+                return out
             offset = 0
             for group, (total, used, _) in zip(heads, requests, strict=True):
                 run_bsnd(group[0], group[1], group[2], out[offset:offset + used], used)

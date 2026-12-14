@@ -122,28 +122,46 @@ def _get_strassen_ws(device, dtype, cores, need_hm):
     return ws
 
 
-def _resolve_spans(rows):
+def _resolve_spans(rows, bounded=False):
     """Return list of (start, end, hm, dst_off) per image with strict within-image isolation."""
     try:
         from image_wave import _layout
         raw = (_layout.get() or {}).get(rows)
+        if raw is not None and not 1 <= len(raw) <= 3:
+            return None
     except Exception:
         raw = None
     if raw and 1 <= len(raw) <= 3:
         out = []
-        dst = 0
+        dst = pos = 0
         for s, e, *_ in raw:
             ln = e - s
-            if ln < 256:
+            if s != pos or e > rows or ln < 256:
                 return None
-            hm = (ln // 256) * 128
+            hm = (ln + 31) // 32 * 16 if bounded else ln // 256 * 128
             out.append((int(s), int(e), int(hm), int(dst)))
             dst += hm
-        return out
+            pos = e
+        return out if pos == rows else None
     if rows >= 16384:
-        hm = (rows // 256) * 128
+        hm = (rows + 31) // 32 * 16 if bounded else rows // 256 * 128
         return [(0, rows, hm, 0)]
     return None
+
+
+def _check_fc2_apre(ws_a_fc2, spans, inputs):
+    """The FC2 transform is compact, with no padding or FC1 tail rows."""
+    import torch
+    if not spans:
+        raise ValueError('FC2 apre requires Strassen spans')
+    expected = (4, sum(sp[2] for sp in spans), 3584)
+    if (ws_a_fc2.shape != expected or ws_a_fc2.dtype != torch.bfloat16
+            or ws_a_fc2.device != inputs[0].device or not ws_a_fc2.is_contiguous()):
+        raise ValueError(f'expected contiguous BF16 FC2 apre workspace {expected} on {inputs[0].device}')
+    begin = ws_a_fc2.data_ptr()
+    end = begin + ws_a_fc2.numel() * ws_a_fc2.element_size()
+    if any(t.data_ptr() < end and begin < t.data_ptr() + t.numel() * t.element_size() for t in inputs):
+        raise ValueError('FC2 apre workspace overlaps FC1 tensors')
 
 
 def install(mlp):
@@ -162,6 +180,8 @@ def install(mlp):
     cores = lib.cores()
     if cores <= 0:
         return False
+    # Older queue modules only accept complete 128-row half tiles.
+    bounded = getattr(lib, 'STRASSEN_HALF_ALIGN', None) == 16
     raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
 
     use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1' and hasattr(lib, 'strassen_fc1')
@@ -172,7 +192,7 @@ def install(mlp):
         def strassen_prep(phase, *pargs):
             if phase == 'init':
                 y, av_cores = pargs
-                spans = _resolve_spans(len(y))
+                spans = _resolve_spans(len(y), bounded)
                 if not spans or not y.is_contiguous() or y.dtype != w.dtype or y.device != w.device:
                     return None
                 total_hm = sum(sp[2] for sp in spans)
@@ -182,7 +202,7 @@ def install(mlp):
                     y_ptr=y.data_ptr(),
                     y_len=len(y),
                     spans=spans,
-                    launched=[False] * len(spans),
+                    r_done=[0] * len(spans), launched=[False] * len(spans),
                     ws=ws,
                     total_hm=total_hm,
                 )
@@ -192,11 +212,15 @@ def install(mlp):
                     return
                 ws = state['ws']
                 for i, (s, e, hm, dst) in enumerate(state['spans']):
-                    if not state['launched'][i] and sl_stop >= s + 2 * hm:
-                        lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm, av_cores)
-                        state['launched'][i] = True
+                    done = state['r_done'][i]
+                    ready = hm if sl_stop >= e else min(hm, max(0, sl_stop - s - hm))
+                    if ready > done:
+                        lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm,
+                                          av_cores, done, ready - done, *((e - s,) if bounded else ()))
+                        state['r_done'][i] = ready
+                        state['launched'][i] = ready == hm
 
-        def project_strassen(x):
+        def project_strassen(x, ws_a_fc2=None):
             padded = getattr(x, '_h3_fc1_padded', None)
             if padded is not None:
                 del x._h3_fc1_padded
@@ -205,8 +229,12 @@ def install(mlp):
                 del x._h3_strassen_state
             if (x.ndim != 2 or x.shape[1] != 5376 or x.dtype != w.dtype or x.device != w.device
                     or not x.is_contiguous() or len(x) <= 0 or len(x) > 98304):
+                if ws_a_fc2 is not None:
+                    raise ValueError('FC2 apre requires a valid BF16 FC1 input')
                 return mlp.act_fn(torch.mm(x, unpack_strassen(w).t()))
             if len(x) < 16384:
+                if ws_a_fc2 is not None:
+                    raise ValueError('FC2 apre requires Strassen spans')
                 ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
                 y = x.new_empty((len(x), 7168))
                 lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
@@ -217,8 +245,10 @@ def install(mlp):
                 spans = state['spans']
                 ws = state['ws']
             else:
-                spans = _resolve_spans(len(x))
+                spans = _resolve_spans(len(x), bounded)
                 if not spans:
+                    if ws_a_fc2 is not None:
+                        raise ValueError('FC2 apre requires Strassen spans')
                     ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
                     y = x.new_empty((len(x), 7168))
                     lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
@@ -227,7 +257,8 @@ def install(mlp):
                 ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
                 lib.strassen_bpre((w, ws['ws_b']), full_aiv)
                 for s, e, hm, dst in spans:
-                    lib.strassen_apre((x, ws['ws_a']), ws['cap_hm'], s, dst, hm, full_aiv)
+                    lib.strassen_apre((x, ws['ws_a']), ws['cap_hm'], s, dst, hm, full_aiv, 0, hm,
+                                      *((e - s,) if bounded else ()))
             key = ('strassen', len(x), len(spans), state is not None)
             if key not in _seen:
                 print(f'[H3] Strassen-Winograd FC1+SwiGLU active rows={len(x)} imgs={len(spans)} '
@@ -235,35 +266,23 @@ def install(mlp):
                 _seen.add(key)
             y = x.new_empty((len(x), 7168))
             sp_args = [0, 0, 0, 0, 0, 0]
-            tails = []
+            lengths = [0, 0, 0] if bounded else []
             for idx, (s, e, hm, dst) in enumerate(spans):
                 sp_args[2 * idx] = s
                 sp_args[2 * idx + 1] = hm
-                t0 = s + 2 * hm
-                if t0 < e:
-                    tails.append((t0, e))
-            lib.strassen_fc1(
-                (x, ws['ws_a'], w, ws['ws_b'], y, ws['ws_tile'], ws['c_save']),
-                ws['cap_hm'],
-                sp_args[0], sp_args[1], sp_args[2], sp_args[3], sp_args[4], sp_args[5],
-                cores,
-            )
-            if tails:
-                if len(tails) == 1:
-                    t0, t1 = tails[0]
-                    xt = x[t0:t1].contiguous()
-                    yt = x.new_empty((t1 - t0, 7168))
-                    lib.fc1_tail((xt, w, yt, ws['ws_tile']), len(xt), 0)
-                    y[t0:t1].copy_(yt)
-                else:
-                    xt = torch.cat([x[t0:t1] for t0, t1 in tails], dim=0).contiguous()
-                    yt = x.new_empty((len(xt), 7168))
-                    lib.fc1_tail((xt, w, yt, ws['ws_tile']), len(xt), 0)
-                    off = 0
-                    for t0, t1 in tails:
-                        ln = t1 - t0
-                        y[t0:t1].copy_(yt[off:off + ln])
-                        off += ln
+                if bounded:
+                    lengths[idx] = e - s
+            tensors = (x, ws['ws_a'], w, ws['ws_b'], y, ws['ws_tile'], ws['c_save'])
+            if ws_a_fc2 is None:
+                lib.strassen_fc1(tensors, ws['cap_hm'], *sp_args, cores, *lengths)
+            else:
+                _check_fc2_apre(ws_a_fc2, spans, tensors)
+                lib.strassen_fc1_apre(tensors + (ws_a_fc2,), ws['cap_hm'], *sp_args, cores, *lengths)
+            if not bounded:
+                for s, e, hm, _ in spans:
+                    start = s + 2 * hm
+                    if start < e:
+                        lib.fc1_tail((x[start:e], w, y[start:e], ws['ws_tile']), e - start, 0)
             return y
 
         def forward(x):

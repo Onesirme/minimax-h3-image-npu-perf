@@ -19,6 +19,8 @@ void peer_add_bf16(int, void*, Ptr, Ptr, Ptr, int);
 void pack(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int, int, int, float);
 void gate(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
 void gate_p2p(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
+void gate_p2p_strassen(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr,
+                       int, int, float, int, int, int, const int*);
 void unpack(int, void*, Ptr, Ptr, int, int);
 }
 
@@ -128,6 +130,42 @@ static PyObject* queued_gate_p2p_peer(PyObject*, PyObject* args) {
     OpCommand::RunOpApi("H3GateP2PPeer", [cores, stream, p, peer_ptr, rows, step, eps, gs, hs, ss]() -> int {
         gate_p2p(cores, stream, p[0], p[1], p[2], peer_ptr, p[3], p[4], p[5], p[6], p[7], p[8],
                  rows, step, eps, gs, hs, ss);
+        return 0;
+    });
+    Py_RETURN_NONE;
+}
+
+static PyObject* queued_gate_p2p_strassen(PyObject*, PyObject* args) {
+    int cores, rows, step, gs, hs, ss;
+    float eps;
+    PyObject* ts;
+    unsigned long long addr;
+    std::array<int, 11> a;
+    if (!PyArg_ParseTuple(args, "iOKiifiii" "ii" "(iiiiiiiii)", &cores, &ts, &addr,
+                          &rows, &step, &eps, &gs, &hs, &ss, &a[0], &a[1],
+                          &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &a[8], &a[9], &a[10]))
+        return nullptr;
+    const Args<10> tensors(ts);
+    const auto& y = tensors.owners[8];
+    const auto& ws = tensors.owners[9];
+    if (!addr || cores <= 0 || rows <= 0 || a[0] < 0 || a[1] <= 0 ||
+        y.dim() != 2 || y.size(1) != 5376 || y.size(0) - a[0] < rows ||
+        !y.is_contiguous() || !ws.is_contiguous() || ws.device() != y.device() ||
+        y.scalar_type() != at::kBFloat16 || ws.scalar_type() != at::kBFloat16 ||
+        ws.numel() < 4LL * a[1] * 2688)
+        throw std::invalid_argument("invalid Strassen gate workspace");
+    for (int k=2; k<11; k+=3) {
+        int s=a[k], hm=a[k+1], dst=a[k+2];
+        if (s < 0 || hm < 0 || dst < 0 || s+2LL*hm > y.size(0) || dst > a[1]-hm ||
+            (hm && rows > hm))
+            throw std::invalid_argument("invalid Strassen gate span");
+    }
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    const auto p = tensors.ptr;
+    OpCommand::RunOpApi("H3GateP2P5376Strassen", [=]() -> int {
+        gate_p2p_strassen(cores, stream, p[0], p[1], p[2], reinterpret_cast<Ptr>(addr),
+                          p[3], p[4], p[5], p[6], p[7], p[8], p[9],
+                          rows, step, eps, gs, hs, ss, a.data());
         return 0;
     });
     Py_RETURN_NONE;
@@ -310,6 +348,43 @@ extern "C" int queued_cmo_prefetch(void* ptr, size_t bytes) noexcept {
     }
 }
 
+extern "C" void boundary_norm(int,void*,Ptr,Ptr,Ptr,Ptr,Ptr,Ptr,Ptr,Ptr,int,int,float,int,int,int,bool);
+
+static PyObject* queued_boundary_norm(PyObject*, PyObject* args) {
+    int cores, final;
+    float eps;
+    PyObject* ts;
+    if (!PyArg_ParseTuple(args, "iOfp", &cores, &ts, &eps, &final)) return nullptr;
+    const Args<8> a(ts);
+    const auto& v=a.owners;
+    const int width=5376;
+    const int rows=v[0].size(0);
+    if (cores<=0 || rows<=0 || rows>98304 || v[0].dim()!=2 || v[0].size(1)!=width ||
+        v[2].sizes()!=v[0].sizes() || v[7].sizes()!=v[0].sizes() ||
+        v[3].numel()!=width || v[6].numel()!=rows ||
+        (v[6].scalar_type()!=at::kInt && v[6].scalar_type()!=at::kLong))
+        throw std::invalid_argument("invalid boundary norm shape");
+    for (int j=0;j<8;++j) {
+        const auto& t=v[j];
+        bool table=j==1 || j==4 || j==5;
+        if (t.device().type()!=c10::DeviceType::PrivateUse1 || t.device()!=v[0].device() ||
+            (j!=6 && t.scalar_type()!=(j==7 && final ? at::kFloat : at::kBFloat16)) ||
+            (table ? t.dim()!=2 || t.size(1)!=width || t.stride(1)!=1 || t.size(0)==0
+                   : !t.is_contiguous()))
+            throw std::invalid_argument("invalid boundary norm tensor");
+    }
+    if (v[4].size(0)!=v[5].size(0) || (final && v[4].size(0)!=1))
+        throw std::invalid_argument("invalid boundary norm modulation");
+    int step=v[6].element_size()/4, gs=v[1].stride(0), ss=v[4].stride(0), ts0=v[5].stride(0);
+    auto stream=c10_npu::getCurrentNPUStream().stream(false);
+    const auto p=a.ptr;
+    OpCommand::RunOpApi("H3BoundaryNorm", [=]() -> int {
+        boundary_norm(cores,stream,p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],
+                      rows,step,eps,gs,ss,ts0,final);
+        return 0;
+    });
+    Py_RETURN_NONE;
+}
 template<PyCFunction fn>
 static PyObject* checked(PyObject* self, PyObject* args) {
     try {
@@ -324,12 +399,14 @@ static PyObject* checked(PyObject* self, PyObject* args) {
 
 static PyObject* core_count(PyObject*, PyObject*) { return PyLong_FromLong(aiv()); }
 static PyMethodDef methods[] = {
+    {"queued_boundary_norm", checked<queued_boundary_norm>, METH_VARARGS, nullptr},
     {"aiv", core_count, METH_NOARGS, nullptr},
     {"queued_pack", checked<queued_pack>, METH_VARARGS, nullptr},
     {"queued_gate", checked<queued_gate>, METH_VARARGS, nullptr},
     {"queued_gate_p2p", checked<queued_gate_p2p>, METH_VARARGS, nullptr},
     {"queued_peer_add_bf16", checked<queued_peer_add_bf16>, METH_VARARGS, nullptr},
     {"queued_gate_p2p_peer", checked<queued_gate_p2p_peer>, METH_VARARGS, nullptr},
+    {"queued_gate_p2p_strassen", checked<queued_gate_p2p_strassen>, METH_VARARGS, nullptr},
     {"queued_unpack", checked<queued_unpack>, METH_VARARGS, nullptr},
     {"can_access_peer", checked<can_access_peer>, METH_VARARGS, nullptr},
     {"enable_peer_access", checked<enable_peer_access>, METH_VARARGS, nullptr},

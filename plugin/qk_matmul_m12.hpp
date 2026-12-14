@@ -402,7 +402,12 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                 uint32_t mL0Actual = (mL0Idx < mL0Loop - 1U) ? L0TileShape::M : (mActual - mL0Idx * L0TileShape::M);
                 l0CPingPongFlag = pingPongState->l0CPingPongFlag;
                 pingPongState->l0CPingPongFlag = 1U - pingPongState->l0CPingPongFlag;
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                // PV shares the two L0C slots and uses explicit FIX_M events.
+                // With unit flags, acquire each slot once and release it on its last tile.
+                const uint32_t tile = nL1Idx * mL0Loop + mL0Idx;
+                if (!ENABLE_UNIT_FLAG_ || tile < STAGES) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                }
                 for (uint32_t kL0Idx = 0; kL0Idx < kL0Loop; kL0Idx++) {
                     l0ABPingPongFlag = pingPongState->l0ABPingPongFlag;
                     pingPongState->l0ABPingPongFlag = 1U - pingPongState->l0ABPingPongFlag;
@@ -431,19 +436,25 @@ struct BlockMmad<MmadAtlasA2FAIQKT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_, ND2NZ_S
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0ABPingPongFlag);
                     bool initMmad = (kL0Idx == 0U);
                     uint32_t mL0Align = (mL0Actual + BLOCK_SIZE - 1U) / BLOCK_SIZE * BLOCK_SIZE;
+                    const uint8_t unitFlag = ENABLE_UNIT_FLAG_ ? (kL0Idx + 1U == kL0Loop ? 0b11 : 0b10) : 0;
                     tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
-                             mL0Align, nActual, kL0Actual, initMmad);
+                             mL0Align, nActual, kL0Actual, initMmad, unitFlag);
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
                 }
-                AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
-                AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                if constexpr (!ENABLE_UNIT_FLAG_) {
+                    AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                }
                 // M12 Contiguous 128x128 sub-tile write (stride=128, ZERO 512-col stride!)
                 uint32_t tileOff = mL0Idx * (L0TileShape::M * maxKVStackLen) + nL1Idx * (L0TileShape::M * l1NDynamic);
                 LayoutC layoutCTile(mL0Actual, nActual, l1NDynamic);
                 auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL0Actual, nActual));
-                copyL0CToGm(gC[tileOff], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C);
-                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                copyL0CToGm(gC[tileOff], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C,
+                            ENABLE_UNIT_FLAG_ ? 0b11 : 0);
+                if (!ENABLE_UNIT_FLAG_ || tile + STAGES >= nL1Loop * mL0Loop) {
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                }
             }
         }
     }

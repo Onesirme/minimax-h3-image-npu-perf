@@ -42,21 +42,26 @@ def _contiguous_spans(pos_cpu):
     return spans
 
 
-def _verify_partition(text_pos_cpu, img_pos_cpu, seq_len):
-    """Verify text_pos and img_pos are disjoint, in-bounds, and cover every row in [0, seq_len)."""
-    t_vals = text_pos_cpu.reshape(-1).tolist()
-    i_vals = img_pos_cpu.reshape(-1).tolist()
-    if len(t_vals) + len(i_vals) != seq_len:
+def _verify_partition(text_pos_cpu, img_pos_cpu, seq_len, *, allow_padding=False):
+    """Validate disjoint spans and optionally return the zero-filled padding gaps."""
+    if not allow_padding and text_pos_cpu.numel() + img_pos_cpu.numel() != seq_len:
         return None
     t_spans = _contiguous_spans(text_pos_cpu)
     i_spans = _contiguous_spans(img_pos_cpu)
     covered = sorted([(a, b) for a, b, _, _ in t_spans] + [(a, b) for a, b, _, _ in i_spans])
     cur = 0
+    gaps = []
     for a, b in covered:
-        if a != cur or b <= a:
+        if a < cur or b <= a or b > seq_len:
             return None
+        if a > cur:
+            gaps.append((cur, a))
         cur = b
-    if cur != seq_len:
+    if cur < seq_len:
+        gaps.append((cur, seq_len))
+    if allow_padding:
+        return t_spans, i_spans, gaps
+    if gaps:
         return None
     return t_spans, i_spans
 
@@ -73,6 +78,7 @@ def install_step_fast(model, table=None):
     state = {"key": None, "rope": None, "text_embed": None, "spans": None, "active": False}
     orig_forward = model.forward
     orig_embed = model._embed
+    logged_packed = False
 
     def clear():
         state["key"] = None
@@ -95,7 +101,7 @@ def install_step_fast(model, table=None):
                    refiner_max_seqlen, seq_len, device, local_span,
                    num_requests=1, global_positions=None):
         if (not state["active"] or global_positions is not None
-                or local_span[1] != seq_len or audio_x.shape[0] != 0
+                or local_span[1] != seq_len or local_span[0] != 0
                 or audio_pos.shape[0] != 0 or model.audio_patch_proj is not None):
             return orig_embed(
                 x=x, audio_x=audio_x, text_embeddings_selected=text_embeddings_selected,
@@ -106,13 +112,16 @@ def install_step_fast(model, table=None):
                 global_positions=global_positions,
             )
 
+        nonlocal logged_packed
         # Latent embedder (depends on x at every step)
         x_rows = x.view(-1, x.shape[-1]).index_select(0, img_pos).to(torch.float32)
         video_embed, _ = model.video_patch_proj(x_rows)
-        video_bf16 = video_embed.to(torch.bfloat16)
 
         # Text refiner is strictly invariant across steps 0..N-1 of the same wave
-        text_bf16 = state["text_embed"]
+        # Packed image waves have a dense audio placeholder but no audio positions.
+        # Keep the original per-step refiner calls for those inputs.
+        packed = audio_x.shape[0] != 0
+        text_bf16 = None if packed else state["text_embed"]
         if text_bf16 is None:
             text_rows = text_embeddings_selected.to(device=device, dtype=torch.bfloat16)
             te, _ = model.condition_proj(text_rows)
@@ -123,20 +132,26 @@ def install_step_fast(model, table=None):
                 num_requests=num_requests,
             )
             text_bf16 = te.to(torch.bfloat16)[: text_pos.shape[0]].contiguous()
-            state["text_embed"] = text_bf16
+            if not packed:
+                state["text_embed"] = text_bf16
 
         spans = state["spans"]
         if spans is not None:
-            t_spans, i_spans = spans
+            t_spans, i_spans, gaps = spans
             embeddings = torch.empty((seq_len, model.hidden_size), device=device, dtype=torch.bfloat16)
+            for ds, de in gaps:
+                embeddings[ds:de].zero_()
             for ds, de, ss, se in t_spans:
                 embeddings[ds:de].copy_(text_bf16[ss:se])
             for ds, de, ss, se in i_spans:
-                embeddings[ds:de].copy_(video_bf16[ss:se])
+                embeddings[ds:de].copy_(video_embed[ss:se])
+            if packed and not logged_packed:
+                print(f"[H3] M44 step_fast active video_patch_proj={video_embed.dtype}", flush=True)
+                logged_packed = True
         else:
             embeddings = torch.zeros((seq_len, model.hidden_size), device=device, dtype=torch.bfloat16)
             embeddings.index_add_(0, text_pos, text_bf16)
-            embeddings.index_add_(0, img_pos, video_bf16[: img_pos.shape[0]])
+            embeddings.index_add_(0, img_pos, video_embed[: img_pos.shape[0]].bfloat16())
 
         t_emb = model.time_embedder(unique_timesteps)
         return embeddings, t_emb
@@ -176,7 +191,7 @@ def install_step_fast(model, table=None):
                 i_cpu = i_ten.detach().cpu() if i_ten is not None else None
                 a_empty = a_ten is None or a_ten.numel() == 0
                 if a_empty and t_cpu is not None and i_cpu is not None:
-                    state["spans"] = _verify_partition(t_cpu, i_cpu, seq_len)
+                    state["spans"] = _verify_partition(t_cpu, i_cpu, seq_len, allow_padding=True)
             state["active"] = True
             if kwargs.get("rope_table") is None:
                 if state["rope"] is None and hasattr(model, "prepare_rope_table"):

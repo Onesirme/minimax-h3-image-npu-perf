@@ -55,15 +55,18 @@ class Launcher(unittest.TestCase):
             for devices in (1, 2, 4, 8):
                 with patch.dict(os.environ, {}, clear=True), patch.object(launch, "visible_count", return_value=devices), \
                         patch.object(sys, "argv", ["launch.py", "--model-dir", name]), patch.object(os, "execv") as run, patch("plugin.ascendc_runtime.load") as load, patch("plugin.catlass_fc1.load") as load_fc1, \
-                        patch("plugin.catlass_qkv.load") as load_qkv, patch("plugin.direct_png._library") as png:
+                        patch("plugin.catlass_qkv.load") as load_qkv, patch("plugin.vae_ascendc.load") as load_vae, \
+                        patch("plugin.direct_png._library") as png:
                     launch.main()
                     self.assertEqual(load.called, devices >= 2)
                     self.assertEqual(load_fc1.called, devices >= 2)
                     self.assertEqual(os.environ["H3_CATLASS_QKV_PACK"], "1" if devices >= 2 else "0")
                     if devices >= 2:
                         load_qkv.assert_called_once_with(build=True)
+                        load_vae.assert_called_once_with(build=True)
                     else:
                         load_qkv.assert_not_called()
+                        load_vae.assert_not_called()
                     png.assert_not_called()
                     command = run.call_args.args[1]
                     self.assertEqual(command[2:5], ["serve", str(Path(name).absolute()), "--omni"])

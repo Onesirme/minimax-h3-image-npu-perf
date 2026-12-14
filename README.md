@@ -10,73 +10,12 @@ tags:
 
 本方案面向单张昇腾 A3（双逻辑 Die、各 64 GiB HBM，动态兼容 `Ascend910_9362` 20-AIC/40-AIV 与 `Ascend910_9382` 24-AIC/48-AIV），基于参考镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 及官方挂载的 `MiniMax-H3-Image` 权重实现端到端离线推理加速。仓库不含任何模型权重、预生成图片或预编译产物。
 
----
+- **严格遵守赛题合规边界**：全部使用官方挂载权重，**零模型量化**（无权重量化、激活动态量化或算子内部临时量化）；严格执行每图完整 6 步 × 50 层稠密 DiT、50 层 Qwen3-VL 文本编码与完整 4K VAE 解码，**零跳步/跳层/稀疏/Token Drop/跨步或跨请求特征缓存**；所有权重布局重排（`FRACTAL_NZ` / 象限重排）均在服务启动/首次前向时由官方权重在线无损生成（`0-ULP` 可逆），NPUGraph 预热严格使用全零 dummy 输入且正式请求零新捕获。
+- **当前主线（`R53`，基于已获官方 `65.237143 分` / `208.58 s` / `CLIPScore=0.389787` 的 `R44b` 演进）**：开发机 `Ascend910_9382` 单核 `taskset -c 0` 纯 `bash start.sh` 双场认证 Standard `1+15` = **`166.055 s`（`11.070 s/img`）**、15-Distinct `1+15` = **`165.418 s`（`11.028 s/img`）**，`265 passed, 0 failed`，`zh4k-001 PSNR = 20.900 dB`、`zh4k-002 PSNR = 24.849 dB`，`16/16` 唯一 `50,339,652 B` 无损 PNG。
 
-## 合规声明与优化申报（对应赛题规则）
+历史实验记录：[单图权重放置实验](experiments/v08/README.md)、[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)、[v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 与 [v0.4 并发实验](experiments/README.md)。
 
-- **严格遵守禁止行为边界**：
-  - 全部使用官方挂载权重，**零模型量化**（无权重量化、无激活动态量化、无算子内部临时量化）；
-  - **零有效计算省略**：严格执行完整 50 层 DiT × 6 步稠密去噪、完整 50 层 Qwen3-VL 文本编码与完整 4K VAE 解码，无稀疏注意力、无跳层/跳步、无 Token Drop、无跨步特征缓存；
-  - **零请求作弊与跨请求复用**：不识别 `session_id`/提示词/种子，每条请求均严格按各自 `seed` 使用 CPU 随机数生成器独立采样初始噪声并独立完成文本编码、去噪和解码，输出严格 `4096 × 4096` 无损 PNG（`50,339,652 B`）；
-  - 仅在初始化/首次执行时复用与具体请求完全无关的编译产物和固定常量（6 步固定时间表 `pdd_sigmas` 对应的 `StepTable` AdaLN 常量及 `(text_len, h, w)` 几何位置打包索引 `_PACKED_CACHE`）。
-
-### 1. 权重格式与布局转换说明（100% 运行时无损可复现）
-
-所有权重布局转换均在服务启动/首次前向时直接从官方挂载的 BF16 Safetensors 权重在内存中无损生成，不在磁盘保存任何转换后权重副本，评审方直接运行 `bash start.sh --model-dir <官方权重路径>` 即可完全复现：
-
-| 组件 | 转换方式 | 数值性质 | 源码位置 |
-| :--- | :--- | :--- | :--- |
-| DiT 50 层 200 个线性投影权重（QKV / Out / FC1 / FC2） | 从官方 BF16 ND 权重实时无损重排为昇腾 `FRACTAL_NZ` 及 CATLASS 分块布局（`FC1` 与 `QKV` 分别按各自 `pack_strassen` 无损排布为 4 个 `FRACTAL_NZ` 象限——其中 `QKV` 在 Q/K/V 各自 28 头内按 14+14 头与 K 维 2688+2688 切分，`unpack_strassen(pack_strassen(w))` 均逐比特 `0-ULP` 可逆；Winograd 线性组合均在单次前向于临时共享工作区在线生成并逐层覆写，不保存任何有损权重副本） | 数值无损（`0-ULP`） | `plugin/dual_die.py`, `plugin/catlass_qkv.py`, `plugin/catlass_fc1.py` |
-| Qwen3-VL 50 层线性权重（`qkv_proj` / `o_proj` / `gate_up_proj` / `down_proj`） | 运行时调用 `torch_npu.npu_format_cast(..., 29)` 转为 `FRACTAL_NZ` | 数值无损（`0-ULP`） | `plugin/text_fusion.py` |
-| 4K VAE Decoder 24 块 98 个线性权重 | 运行时调用 `torch_npu.npu_format_cast(..., 29)` 转为 `FRACTAL_NZ` | 数值无损（`0-ULP`） | `plugin/vae_fusion.py` |
-
-### 2. 修改模块与实际计算精度 / 累加精度明细
-
-| 模块与文件 | 优化内容 | 实际计算精度与累加精度 | 对照基线数值验证 |
-| :--- | :--- | :--- | :--- |
-| **DiT QKV + QK-Norm + RoPE + Pack (`M35d`/`R44b`)**<br>`plugin/r24_qkv.cpp`, `plugin/r24_queue.cpp`, `plugin/catlass_qkv.py`, `plugin/block_chain.py`, `plugin/tp_overlap.py` | **纯 BF16 14+14 头切分 N-Band Strassen-Winograd `QKV+QK-Norm+RoPE+Pack`**（动态按 `aicCoreNum` 选 `(nb=3, sw=4)` 适配 20-AIC / `(nb=2, sw=3)` 适配 24-AIC，复用 `catlass_fc1._strassen_ws` 零额外 HBM；Layer 0 无前序 `fc2` 时走精确 `mode=3` nZ 投影；Layer 1–49 的在线预处理经 `ev_start` 同步在上一层 `fc2` 旁路流重叠，尾行由 `mode=2` 完整精确计算，严格图内隔离） | 纯 **BF16 输入/权重**、**FP32 L0C 累加**、**FP32 Winograd 重组 / QK-Norm / RoPE**、BF16 Q/K 与 FP16 V 输出（**零量化**、零逐行动态缩放，代数精确双线性恒等式） | `pack/unpack diff_bits=0`；Layer 0 `mode=3` 与尾行 `0-ULP`；异构 B=3 `Q/K/V SNR=41.65/41.76/42.20 dB`；`img0/img2` **0-bit 跨请求绝对隔离**；20-AIC 单项 `-107.8 ms/img`；设 `H3_STRASSEN_QKV=0` 回退标准 CATLASS `r24_qkv` |
-| **DiT Dense FlashAttention (`M12 FA 35124`)**<br>`plugin/m12_fa.cpp`, `plugin/catlass_fa.py` | 纯 AscendC 完整稠密 3-Q 连续流水 FlashAttention（无稀疏，动态读取 `aicCoreNum`，直出 BSND；PV 累加融合混合精度 `AscendC::Axpy(acc_fp32, pin_fp16, 1.0)` 替代 `Cast+Add`，保留精确 FP32 `Div`） | 与参考镜像内置官方 `MindIE-SD ascend_laser_attention` 精度完全对齐：`Q/K` 为 **BF16**（×1/256）、`V` 为 **FP16**（×1/256）、`QK^T` 与 `PV` 矩阵乘均为 **FP32 L0C 累加**、在线全局 `max/sum/rescale` 与 `acc` 累加均为 **FP32**、块内 scores/probs/partial 为 **FP16**、最终输出 **BF16**（×256） | 与原版 `35124` 逐比特一致（`max_ulp=0`, `SNR=54.50 dB vs FP32`）；可设 `H3_M12_FA=0` 回退镜像原生 LaserAttention |
-| **DiT FC1+SwiGLU & OutProj/FC2 (`R42b`/`R44b`)**<br>`plugin/m9_fc1.cpp`, `plugin/m9_queue.cpp`, `plugin/catlass_fc1.py`, `plugin/tp_overlap.py`, `plugin/block_chain.py` | **纯 BF16 N-Band 片上融合 2-Accumulator Strassen-Winograd `FC1+SwiGLU`**（按 `aicCoreNum` 动态选 `<2,6>` 适配 20-AIC / `<2,3>` 适配 24-AIC，严格图内 `floor(len/256)*128` 切分，零跨请求混合；尾行与预热走零解包 `fc1_tail_swiglu_nz`；在线权重/激活预处理经 `ev_start` 同步在 `out_proj` 旁路流重叠）；Out/FC2 走 CATLASS 纯 AIC NZ GEMM | 纯 **BF16 输入/中间值**、**FP32 L0C 矩阵乘累加**、**FP32 Winograd 线性重组**、**FP32 SwiGLU**、BF16 输出（**零量化**、零逐行动态缩放，代数精确 $C = AB$ 双线性恒等式） | `img1×100×` 验证 `img0/img2` **0-bit 跨请求绝对隔离**；20-AIC `<2,6>` 与 `<2,4>` 逐位一致（`max_ulp=0`）并再快 `-18.4 ms/img`；设 `H3_STRASSEN_FC1=0` 回退标准 CATLASS `m9_fc1` |
-| **DiT TP2 通信与残差门控 (`M34d`)**<br>`plugin/ascendc_ops.cpp`, `plugin/ascendc_queue.cpp`, `plugin/tp_overlap.py` | 零拷贝 Direct Peer-HBM（`SIO=1`）+ CANN 硬件跨 Die Notify（`OpCommand::RunOpApi`）+ 融合 `H3GateP2P5376`（动态读取 `aiv()` 适配 40/48 AIV） | BF16 局部与对端读取、**FP32 跨卡求和 + FP32 残差门控 + FP32 RMSNorm + FP32 AdaLN 调制**、BF16 输出 | 双卡 `torch.equal=True`（`0-ULP`） |
-| **Qwen3-VL 文本编码加速 (`R39b`/`R42b`/`R44b`)**<br>`plugin/text_fusion.py`, `plugin/dual_die.py`, `H3PeerAddBF16` | 同波次纯文本因果批处理 + Fused QKV/SwiGLU + 复用 `PeerHBMContext` SIO 缓冲区与硬件 Notify + **设备常驻 `rotary_inv_freq` 与 50 层因果分桶共享内存池 `torch.npu.NPUGraph`**（首次预热去噪结束后、预热 HTTP 返回前，以请求无关的纯全零 `[3, S, 5120]` BF16 张量与 `0..S-1` 位置预捕获 `S∈{128,256,384,512}` 四个桶并共用 `graph_pool_handle()`，正式请求 0 录图、严格不读取提示词/种子/请求特征） | BF16 线性投影、**FP32 累加**、**FP32 跨卡求和**、**FP32 RoPE 逆频率**、BF16 输出 | 双卡四桶 B3/B2 对比按需图与 Eager `max_ulp=0`；正式计时录图数 `0`；设 `H3_TEXT_GRAPH=0` 回退 Eager |
-| **4K VAE 并行解码与静态图 (`R37b`/`R40`/`R42b`)**<br>`plugin/vae_fusion.py`, `plugin/vae_split.py`, `plugin/image_wave.py` | 双 Die 图像级并行（`B=2` 零 Tile 通信、`B=3` 减 67% Tile 通信）+ 24 块 `npu_rms_norm`/`npu_swiglu` 融合 + 单一静态 `batch=32` `torch.npu.NPUGraph`（含偶数尾批 `28→32` 对齐入图与 BF16 autocast / 流回退守卫） | 沿用官方 **BF16 AMP**、**FP32 RMSNorm**、**FP32 RoPE 频率** | 16/16 4K 图像 RGB 逐字节一致（`0-diff`） |
-| **并发合批与噪声并行 (`R37b`)**<br>`plugin/image_wave.py`, `plugin/direct_png.py` | TP2 同尺寸请求合批（最大 `H3_WAVE=3`，每请求独立注意力边界）+ Rank 0 后台线程生成 CPU 种子噪声并与 Qwen3-VL 重叠 | 每条请求独立 `torch.Generator(device='cpu').manual_seed(seed)`、FP32 噪声 | 双卡 `0-ULP` 一致 |
-| **启动期 NFS 预取与并行冷编译 (`R38`)**<br>`plugin/nfs_prefetch.py`, `launch.py` | 仅在 NFS/Lustre 且可用内存不足以整包缓存时启用双卡奇偶分片滑动窗口顺序预取（`POSIX_FADV_SEQUENTIAL` + 消费后 `DONTNEED` 控内存）；按 CPU 核数并发编译 4 个离线 C++/AscendC `.so` | 仅加速权重文件读取与内核编译，不改变任何权重数据或推理计算 | 151+ 单元与冷启动联测通过 |
-| **无损 PNG 编码与服务后处理 (`M28`/`R39b`)**<br>`plugin/pack_rgb.c`, `plugin/direct_png.py`, `plugin/fast_json.py`, `plugin/shm_ring.py` | 预缺页 `/dev/shm` 通信环 + L1 融合 NEON 无损 Stored PNG & Base64 直写预分配槽 + 零扫描 ASGI 响应 + 单/双核受限 Pod 异步后处理非阻塞错峰（多核自动关闭） | 严格无损 PNG（Filter 0 + zlib stored + `libdeflate` Adler32/CRC32，固定 `50,339,652 B`） | 与标准无损 PNG + Base64 逐字节完全一致 |
-
-### 3. 环境变量配置说明（默认通过 `start.sh` / `launch.py` 生效）
-
-| 环境变量 | 默认值 | 允许取值 | 用途与生效范围 |
-| :--- | :---: | :---: | :--- |
-| `H3_WAVE` | TP2=`3`（单卡=`1`） | `1..5` | TP2 同尺寸文生图最大合批数；单请求/编辑任务自动走原生单图路径 |
-| `H3_WAVE_WAIT_MS` | `250` | `0..500` | 合批等待上限（ms）；仅 `H3_WAVE>=2` 生效 |
-| `H3_SMART_WAIT` / `H3_FULL_WAIT` | `1` / `1` | `0, 1` | 满批 3 请求立即放行，满批后紧随 2 请求免等待立即入队 |
-| `H3_M12_FA` / `H3_M12_MODE` | `1` / `35124` | `0, 1` / `35124` | 启用纯 AscendC 稠密 3-Q FlashAttention；设 `0` 回退镜像 LaserAttention |
-| `H3_CATLASS_QKV_PACK` / `H3_CATLASS_FC1_SWIGLU` / `H3_CATLASS_OUT_FC2` / `H3_STRASSEN_FC1` / `H3_STRASSEN_QKV` | 全 `1` | `0, 1` | 启用 DiT 全部 200 层 CATLASS BF16/FP32-accum 融合算子与纯 BF16 N-Band Strassen-Winograd `FC1+SwiGLU` / `QKV+Pack`（设 `H3_STRASSEN_FC1=0` 或 `H3_STRASSEN_QKV=0` 分别回退标准 CATLASS 算子） |
-| `H3_PEER_HBM` / `H3_PEER_HBM_SIO` / `H3_ASCENDC_GATE_P2P` | `1` / `1` / `1` | `0, 1` | 启用 DiT 零拷贝 Direct Peer-HBM（SIO）+ 硬件跨 Die Notify + 融合门控 |
-| `H3_PAIR_TEXT` / `H3_TEXT_FUSION` / `H3_TEXT_PEER_HBM` / `H3_TEXT_ATTN_NZ` / `H3_TEXT_GRAPH` | 全 `1` | `0, 1` | 启用 Qwen3-VL 因果批处理、算子融合、直连 Peer-HBM AllReduce、Attention NZ 与 50 层因果分桶静态 `NPUGraph` |
-| `H3_ASYNC_RANDN` / `H3_WAVE_NOISE` | `1` / `1` | `0, 1` | 启用 Rank 0 后台线程 CPU 种子噪声生成与文本编码重叠 |
-| `H3_VAE_IMG_PAR` / `H3_VAE_FUSION` / `H3_VAE_FULL_BATCH` / `H3_VAE_GRAPH` | `1` / `1` / `1` / `1` | `0, 1` | 启用 4K VAE 图像级双卡并行、算子融合与静态 `batch=32` `NPUGraph` |
-| `H3_DIRECT_PNG` / `H3_STORED_PNG` / `H3_FAST_JSON` / `H3_ASYNC_POSTPROC` / `H3_SHM_RING` | 全 `1` | `0, 1` | 启用 L1 融合 NEON 无损 PNG+Base64、零扫描 ASGI 响应与 `/dev/shm` 预缺页环 |
-| `H3_POSTPROC_PACE_MS` | `1200` | `>= 0` | 仅在 `<=2` CPU 核受限 Pod 上启用，非阻塞错峰避免波次交界 CPU 抢占；多核 Pod 及末波自动为 `0` |
-| `H3_NFS_PREFETCH` | `auto` | `auto, force, 0` | 仅在 NFS/Lustre 且可用内存不足整包缓存时启用双卡滑动窗口顺序预取；本地盘自动零开销旁路 |
-
-### 4. 最新主线验证记录
-
-- **R44b 主线最新双场认证（开发机 `Ascend910_9382`，单核 `taskset -c 0`，纯 `bash start.sh`，并发 5）**：
-  - **Standard `1+15`（`6a1fbb`）**：正式 15 图总耗时 **`168.688 s`（`11.246 s/img`）**，较 `R42b`（`169.88 s`）再快 `-1.19 s`，较 64.36 分 `R40`（`173.05 s`）快 **`-4.37 s`**；`CAPTURES warmup 8 formal 0`（正式请求零录图），启动 HBM `62,617 MiB`（零增长），正式 HBM `57,341 MiB`（较 R42b 反降 `687 MiB`），`zh4k-002 PSNR = 24.63 dB`（`macro64 = 29.84 dB, cos = 0.9954`），`LEFTOVER=[]`。
-  - **15-Distinct 全异提示词 `1+15`（`9cb906`）**：正式 15 图总耗时 **`167.884 s`（`11.192 s/img`，Wave 6 达 `9.721 s/img`）**，较 64.36 分 `R40`（`172.851 s`）快 **`-4.97 s` / `-331 ms/img`**；`16/16` 唯一无损 `50,339,652 B` 健康 PNG，`zh4k-001 = 19.31 dB`（高于 R42b `18.95 dB`），`zh4k-002 = 24.63 dB`；全量回归 **`174 passed, 0 skipped`**。
-  - **20-AIC 官方核数芯片加速叠加**：在 `R42b` 的 `M12 FA Axpy`（`-115 ms/img`）与 `Strassen FC1`（`-172 ms/img`）基础上，新增 `M35d Strassen QKV`（20-AIC 单项 `-107.8 ms/img`）、`FC1 <2,6>`（`-18.4 ms/img`, `0-ULP`）及 `Qwen3-VL` 四桶共享池预热零张量预录图（彻底消除正式计时录图与 CPU0 抢占）。
-- **官方评测平台实测（`71cb16b` / R40）**：**作品得分 `64.360268 分`**，正式 15 图总耗时 `213.84 s`（`14.256 s/img`，吞吐 `4.208 张/分钟`，`0` 错误），平均 **`CLIPScore = 0.393734`**（达标）。
-- **历史 R42b 认证基线（`e5e733f`）**：Standard `169.879 s`（`11.325 s/img`）、15-Distinct `168.657 s`（`11.244 s/img`）。
-
----
-
-## 历史演进记录（v0.2 – v0.8）
-
-以下保留早期 `v0.2` 至 `v0.8` 的详细实验脉络以供溯源。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
-
-本方案早期阶段参考了 Ascend/model-agent 公开竞赛 PR 的调度思路（BSD-3-Clause，独立实现，未复制源码或使用其成绩）：
+本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
 | 参考 | 快照提交 | 在本项目中的应用 |
 | --- | --- | --- |
@@ -102,7 +41,38 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 ## 实现与精度
 
-1. **加载与内存分配**。启动器依据 PyTorch 可见的逻辑 NPU 数量和调度器掩码选择并行度，不扩大设备可见范围。关闭多线程权重加载，减少分片同时驻留造成的内存峰值。使用 eager 执行和可扩展内存段。实际占用取决于容器配额和权重布局。
+### R53 双 die 默认路径（规则 II.1–II.4，#279 第 7 项）
+
+- **M44 输入与输出**。默认启用 `H3_STEP_FAST=1`。`plugin/step_fast.py` 保持 `video_patch_proj` 每步使用严格 FP32 输入和投影，写入 BF16 嵌入时才转换。打包图像逐步执行文本细化，校验文本和图像行区间互不重叠且在界内，只对填充间隙写零。`plugin/block_chain.py` 通过 `ascendc_queue.cpp` 调用 `ascendc_ops.cpp` 的 AIV_ONLY 内核 `H3BoundaryNorm`，融合首层 AdaLN 的归一化与调制。末层将门控残差、最终 RMSNorm 与调制合并，保留 BF16 舍入边界，再将 FP32 输出交给原有 PDD 投影。形状、索引或输出头不匹配时保留原路径。
+- **M45d 解码**。`plugin/vae_ascendc.py` 默认启用 `H3_VAE_OUT_RESSCALE=1` 和 `H3_VAE_W2_RESSCALE=1`。`vae_fusion.py` 无损重排 OUT、W2 的 BF16 权重为可逆 NZ 布局，偏置扩展为 FP32。`vae_queue.cpp` 在当前流提交 `vae_fused_gemm.cpp` 的 `H3VaeProjResScale`。各行列块并行投影，配对向量核完成模型自带的逐通道残差乘加，乘积与和分别按 BF16 舍入。双缓冲槽通过跨核标志同步后复用。`vae_ops.cpp` 的 `H3VaeRmsOnly` 以 FP32 归约，按需为相邻子层计算 RMSNorm。
+- **精度与隔离**。保留原模型指定的 FP32 投影，稠密主干使用 BF16/FP16 和 FP32 累加。每图完整执行 6 步、全部层与有效 token，不量化、不做二次幂或逐行缩放、不稀疏化、不跨请求缓存。沿用全零输入预热捕获和每次重放前覆盖输入的流程，正式阶段要求 Qwen 和 VAE 捕获数均为零。核数由设备查询和运行时限额决定，按 `GetBlockNum()` 分工，不写死 AIC/AIV 数。通过 `tests/test_m44_dit_misc.py` 复核逐图扰动、填充和精度，通过 `tests/test_m45_vae_w2_resscale.py` 检查 NZ 权重逐位还原。
+
+### R52 双 die 默认路径（规则 II.1–II.4，#279 第 7 项）
+
+- **M38c 逐图处理尾行**。在 R51 的增量 `strassen_prep`、`ws_a_fc2` 和 20 AIC 双图/三图 QKV `(1,6)` 调度上，`plugin/catlass_fc1.py` 与 `plugin/catlass_qkv.py` 向队列传入每张图的真实行数 (n)。新版 FC1 半区按 `ceil(n/32) × 16` 对齐，QKV 半区精确取 `ceil(n/2)`。`m9_fc1.cpp`、`r24_qkv.cpp` 在每张图内限定上、下半区的读取和写回。奇数行或不满块时缺失的配对行按零处理，所有有效行均参与计算。支持的 4K Strassen 路径省去单独的 `fc1_tail` 和 QKV `mode=2` 尾块发射及每层合计约 269 MB 的权重重读。无准备状态的首层 QKV 仍用 `mode=3`。下文 R51 的半区向下取整公式仅适用于旧版队列。
+- **M42/M42f 解码**。默认 `H3_VAE_W1_SWIGLU=1`、`H3_VAE_QKV_PACK_FUSED=1`。`plugin/vae_w1_swiglu.cpp` 的 `H3VaeW1SwiGLU` 融合 W1 投影与 SwiGLU，`plugin/vae_fused_gemm.cpp` 的 `H3VaeQkvPackFused` 融合 QKV 投影、Q/K 归一化、RoPE 和输出排布。两者使用 CATLASS `MIX_AIC_1_2`，`vae_ops.cpp` 合并向量访存。`vae_ascendc.py` 对这三个源文件、`vae_queue.cpp` 和 `vae_build.sh` 计算 SHA-256 缓存键，启动时由 `launch.py` 构建并加载 `_h3_vae_ext.so`。设备和运行时限额共同决定发射核数，使用 `GetCoreNumAic()`、设备 AIV 查询和 `GetBlockNum()`，不固定 20/24 AIC 或 40/48 AIV。
+- **精度与复核**。新投影使用 BF16 输入及权重、FP32 累加。NZ 权重重排可逆，`tests/test_m42_vae_w1_swiglu.py` 对 W1 和 QKV 逆变换逐位检查（0 ULP），该结论仅针对布局。`tests/test_m38_zero_tail_reload.py` 检查奇数行、尾部补零及扰动单图后的其他图逐位一致性。全程保留稠密注意力、6 步、全部层和有效 token，不量化，不做二次幂或逐行缩放，不做跨请求缓存。延续 R51 的全零输入 NPUGraph 预热，正式阶段要求 Qwen 和 VAE 新捕获数均为零。核对日志中的 `W1+SwiGLU active` 和 `QKV+Pack active`。
+
+### R51 双 die 交付路径与复核（规则 II.1–II.4）
+
+1. **计算与权重**。在下述 R44b 基础上保留每图完整 6 步、50 层、全部有效 token 和稠密注意力。矩阵乘用 BF16/FP16 输入、FP32 累加。QKV、FC1 的 BF16 象限打包与 VAE 的 NZ 转换仅重排权重，逆变换可逐位恢复。Strassen 的临时和差仅在计算时形成，运算次序和 BF16 舍入可能改变输出。不量化、不保存有损权重、不引入动态或二次幂缩放，不复用跨请求特征。
+2. **M36g/h/i 注意力**。默认 `H3_M12_FA=1`、`H3_M12_MODE=35124`。`plugin/qk_matmul_m12.hpp` 用 UnitFlag 同步 QK 的 MMAD 和 Fixpipe。`dit_io.py`、`catlass_fa.py` 校验每图有效长度和填充区，默认 `H3_WAVE=3`，两图或三图在一次发射中各自计算 QK、softmax 和 PV。`m12_fa.cpp` 按图内边界写 BSND 并在核内清零尾部，Q/K 为 BF16，V 和概率为 FP16。单图或批处理条件不满足时仍逐图计算。M36i 额外检验四文档内核的尾部和隔离。队列桥接由 `m12_queue.cpp` 完成。
+3. **R47/48/50b 投影与通信**。默认 `H3_CATLASS_QKV_PACK=1`、`H3_CATLASS_FC1_SWIGLU=1`、`H3_CATLASS_OUT_FC2=1`。在 `catlass_qkv.py`、`r24_qkv.cpp` 和 `catlass_fc1.py`、`m9_fc1.cpp` 中，20 AIC 的双图和三图 QKV 使用 `(1,6)`，单图用 `(3,4)`，24 AIC 用 `(2,3)`。逐图配对行数为 `floor(len/256)*128`，尾行完整计算。`H3_WAVE>=4` 时实际超过三图的布局退出三图 Strassen 路径。默认 `H3_P2P_GATE=1`、`H3_ASCENDC_GATE_P2P=1`、`H3_PEER_HBM=1`。`tp_overlap.py` 在每个分块的配对行就绪后增量执行 `strassen_apre`。多图 OUT IMA 在首块门控后准备 FC1 的 `bpre`，FC2 IMB 在首块门控前准备下一层 QKV 的 `bpre`，均使用重叠阶段的 AIV 数。侧流先等待主流开始事件或首块就绪事件，主流在复用工作区前等待完成事件。`block_chain.py` 在第 49 层 FC2 通过 PeerHBM 做 BF16 求和后执行门控。相关设备核与队列桥接见 `ascendc_ops.cpp`、`ascendc_queue.cpp`、`m9_queue.cpp`、`r24_queue.cpp`。
+4. **R45d/49d 解码与启动**。默认 `H3_ASCENDC=1`、`H3_VAE_FUSION=1`、`H3_VAE_FULL_BATCH=1`、`H3_VAE_RMS_NORM=1`。`launch.py` 并行准备五个扩展。`vae_ascendc.py` 在 `H3_ASCENDC_CACHE` 下按源码和运行库版本加锁，调用 `vae_build.sh` 后原子发布，推理进程只加载。`vae_ops.cpp` 和 `vae_queue.cpp` 提供 AIV_ONLY 的 `H3VaeQkvNormRopePack` 与 `H3VaeResScaleRms`，使用 BF16 张量和 FP32 归约，按硬件与设备限额分配向量核。首次安装时核对 `VaeOps active (cores=...)`。默认 `H3_VAE_GRAPH=1`，`vae_fusion.py` 在预热中用 `torch.zeros_like` 捕获 32 块解码图，每次重放覆盖输入并复制输出。正式请求核对文本与 VAE 新捕获数均为零。`fast_json.py` 在单工作线程异步后处理时默认使用 `H3_POSTPROC_PACE_MS=400`，保留无损 PNG。
+
+
+### R44b 双 die 默认路径与复核
+
+1. **权重布局**。默认 `H3_STRASSEN_QKV=1`。每个 TP2 分片在 Q、K、V 各自的 28 个头内按 14+14 拆分，输入通道按 2688+2688 拆分。四个象限按 nZ 布局存储，`plugin/catlass_qkv.py` 的 `unpack_strassen(pack_strassen(w))` 可逐位还原 BF16 权重。
+2. **QKV 计算**。第 0 层没有上一层的预处理状态，走精确 nZ 投影 `mode=3`。后续 49 层可将准备工作与上一层 FC2 重叠，按图执行稠密 Strassen-Winograd 乘法，尾行单独完整计算。矩阵乘使用 BF16 输入与 FP32 累加。可逆性仅指权重布局，浮点加法顺序变化可能影响后续层舍入。
+3. **FC1 计算**。默认 `H3_STRASSEN_FC1=1`，FC1 与 SwiGLU 融合。20 AIC 使用 `sw=6`，24 AIC 使用 `sw=3`。该参数控制计算块的调度顺序。保留全部通道与尾行，无量化或额外逐行缩放。
+4. **文本预热**。默认 `H3_TEXT_GRAPH=1`。首次去噪结束后，若 TP2 两个 peer 槽位均已使用且 `ping` 为偶数，两个 rank 各自在预热 HTTP 返回前完成一次预捕获。每个长度 S（128、256、384、512）使用形状为 `[3,S,5120]` 的全零 BF16 输入与三轴 `0..S-1` 位置，不读取提示词、种子或请求特征。
+5. **图重放**。同一文本模型的桶共用一个 `graph_pool_handle()`。双请求补到三行，序列向右补齐，每行独立做因果注意力。每次重放前覆盖输入与旋转位置表，执行全部 50 层，再复制有效输出。串行重放只复用图与缓冲区，不复用请求结果。条件不满足时沿用原有按需捕获或普通前向路径。
+6. **完整推理**。每张图保留原有随机数、全部 token、全部 DiT 层与 6 步采样，输出无损 PNG。不剪枝、不稀疏化、不做跨步特征复用。下文 v0.x 各节为历史实验配置。
+7. **复现**。按上节命令启动服务，将服务和客户端均绑定到 CPU 0，发送一次 4K 预热后以并发 5 发送 15 次请求。核对两侧各四条 `Qwen3-VL NPUGraph captured` 均在首次图片 HTTP 200 前出现，并分阶段记录 HBM。单项对照时分别在启动命令前设置 `H3_STRASSEN_QKV=0`、`H3_STRASSEN_FC1=0` 或 `H3_TEXT_GRAPH=0` 后重启。
+
+### 通用实现
+1. **加载与内存分配**。启动器依据 PyTorch 可见的逻辑 NPU 数量和调度器掩码选择并行度，不扩大设备可见范围。关闭多线程权重加载，减少分片同时驻留造成的内存峰值。框架启用 eager 执行和可扩展内存段，插件可在局部捕获 NPU 图。实际占用取决于容器配额和权重布局。
 2. **文本编码器分层放置**。在 TP2 且设置正数 `H3_HOST_LAYERS` 时，插件在解码层构造时将指定数量的前部层分片直接分配到 CPU。沿用上游权重加载器完成切分、融合参数装载与完整性检查。首次放置时包装这些层，每次调用只将当前层参数和缓冲区原样送往计算设备，通过 `torch.func.functional_call` 运行原层。其余层保留在 NPU。主机层只参与文本编码，六次 DiT 前向无需反复搬运这些层。未增加每请求从磁盘重读权重的路径。
 3. **VAE 接缝合并**。每块的位置与重叠区沿用官方网格。对同一行纵向接缝统一调用原生 `_blend`，再按相邻水平重叠宽度分组。水平左操作数始终取原始左块，保留四块交点的计算顺序。分块形状不齐或列数不足时回退到原生拼图。接缝合并保留分辨率、裁剪区和插值系数。
 4. **数值约束**。沿用镜像的 DiT 和 Qwen3-VL BF16 路径、原有 FP32 累加和 PDD 输出头，以及官方 VAE 解码的 BF16 自动混合精度和 FP32 RoPE 频率。不量化、不剪枝、不跳步，不复用请求特征，不对提示词或种子做特判。启用 Laser Attention 时使用镜像内置的输入缩放与 FP16 中间计算，浮点结果可能改变。保留框架自身与输入提示词无关的时间步投影优化。
