@@ -25,10 +25,24 @@ def also_local(server_cls, primary, alternate):
     server_cls.serve = serve
 
 
+
+def patch_keep_alive(config_cls, seconds=120):
+    original = config_cls.__init__
+
+    @functools.wraps(original)
+    def init(self, *args, **kwargs):
+        if kwargs.get("timeout_keep_alive", 5) == 5:
+            kwargs["timeout_keep_alive"] = seconds
+        return original(self, *args, **kwargs)
+
+    config_cls.__init__ = init
+
+
 if __name__ == "__main__":
     import uvicorn
     from vllm_omni.entrypoints.cli.main import main
 
+    patch_keep_alive(uvicorn.Config, int(os.environ.get("H3_KEEP_ALIVE_SEC", "120")))
     if os.environ.get("H3_RECIPE_PORT") == "1":
         also_local(uvicorn.Server, 8000, 18089)
     main()
