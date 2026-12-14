@@ -22,7 +22,7 @@ import psutil
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = Path("/workspace/.op_coord/tmp/v12_60plus_15img")
+OUT = Path(os.getenv("TMPDIR", ".")) / "v12_60plus_15img"
 MODEL = Path("/workspace/model_weights/MiniMax-H3-Image")
 REF = OUT.parent / "v12_wave_eval/ref_zh4k-002.png"
 PNG = OUT / "wave3_15img_002.png"
