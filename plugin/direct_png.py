@@ -6,7 +6,8 @@ import hashlib
 import mmap
 import subprocess
 import tempfile
-from queue import LifoQueue
+from queue import Empty, LifoQueue
+import weakref
 import uuid
 import os
 from pathlib import Path
@@ -101,6 +102,9 @@ def _library():
         fn.stored = lib.pack_png_stored
         fn.stored.argtypes = fn.argtypes
         fn.stored.restype = None
+        fn.b64 = lib.encode_b64
+        fn.b64.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        fn.b64.restype = None
         return fn
     except (OSError, AttributeError, subprocess.SubprocessError):
         return None
@@ -128,12 +132,50 @@ def _png_buffer(h, w):
     size = raw + 5*((raw + 65534)//65535) + 63
     if size > 0x7fffffff:
         raise ValueError("image exceeds single IDAT limit")
-    pool = LifoQueue(maxsize=2)
-    for _ in range(2):
+    pool = LifoQueue(maxsize=3)
+    for _ in range(3):
         buf = np.empty(size, dtype=np.uint8)
         buf[::4096] = 0
         pool.put(memoryview(buf))
     return pool
+
+
+
+_raw_b64_stash = ContextVar("h3_raw_b64", default=None)
+
+
+@lru_cache(maxsize=2)
+def _b64_pool(size):
+    pool = LifoQueue(maxsize=3)
+    for _ in range(3):
+        buf = bytearray(size)
+        for i in range(0, size, 4096):
+            buf[i] = 0
+        pool.put(buf)
+    return pool
+
+
+def _encode_into_slot(fn, png, stash):
+    size = 4 * ((len(png) + 2) // 3)
+    pool = _b64_pool(size)
+    try:
+        buf = pool.get_nowait()
+    except Empty:
+        # A multi-image builder cannot wait for its own response to be sent.
+        return None
+    try:
+        owner = (ctypes.c_ubyte * size).from_buffer(buf)
+        # An ASGI transport can retain a slice even after send() returns.
+        # Recycle only when the final exported view has gone away.
+        weakref.finalize(owner, pool.put_nowait, buf)
+    except BaseException:
+        pool.put_nowait(buf)
+        raise
+    fn.b64(ctypes.addressof(ctypes.c_ubyte.from_buffer(png)), len(png), ctypes.addressof(owner))
+    view = memoryview(owner).cast("B").toreadonly()
+    key = "__H3_RAW_" + uuid.uuid4().hex + "__"
+    stash[key] = (view, view.release)
+    return key
 
 
 def encode_png(rgb):
@@ -149,6 +191,11 @@ def encode_png(rgb):
             ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(png))
             fn.stored(rgb.ctypes.data, w, h, ptr)
         packed = perf_counter()
+        stash = _raw_b64_stash.get()
+        if stash is not None and fn is not None and len(png) >= 1024 * 1024:
+            key = _encode_into_slot(fn, png, stash)
+            if key is not None:
+                return key, packed
         as_string = getattr(pybase64, "b64encode_as_string", None)
         encoded = as_string(png) if as_string else pybase64.b64encode(png).decode("ascii")
         return encoded, packed
@@ -221,6 +268,10 @@ def install(pipeline, server):
 
     if os.getenv("H3_STORED_PNG", "1") == "1" and _library() is not None:
         _png_buffer(4096, 4096)
+        if os.getenv("H3_FAST_JSON") == "1":
+            raw = 4096 * (3 * 4096 + 1)
+            size = raw + 5 * ((raw + 65534) // 65535) + 63
+            _b64_pool(4 * ((size + 2) // 3))
 
     @wraps(factory)
     def post_factory(config):
@@ -285,18 +336,53 @@ def patch_wait(cls):
     if os.getenv('H3_FULL_WAIT','1') != '1' or getattr(native,'_h3',False):
         return
 
+    from dataclasses import replace
+
+    pair_ms = int(os.getenv('H3_PAIR_WAIT_MS', '0'))
+    smart = os.getenv('H3_SMART_WAIT') == '1'
+    decide = getattr(cls, 'get_admission_wait_decision', None)
+    if decide is not None and not smart and pair_ms > 0:
+        @wraps(decide)
+        def extended(self, *, now, dp_concurrent=False):
+            decision = decide(self, now=now, dp_concurrent=dp_concurrent)
+            if (decision.should_wait and decision.max_batch == 3 and decision.deadline is not None
+                    and getattr(self, '_h3_last_full', False)):
+                # The engine also uses deadline to bound its condition wait.
+                # Keep it positive beyond the base window without changing the frozen decision.
+                pair_deadline = now + pair_ms / 1000
+                limit = replace(decision, deadline=max(decision.deadline, pair_deadline))
+                self._h3_window = (limit, decision.deadline, pair_deadline)
+                return limit
+            return decision
+
+        cls.get_admission_wait_decision = extended
+
     @wraps(native)
     def end(self, decision, *, now, stable_since):
         if decision.deadline is None or decision.max_batch != 3:
             return native(self, decision, now=now, stable_since=stable_since)
         waiting = self.num_waiting_requests()
-        if os.getenv("H3_SMART_WAIT") == "1":
-            pair = waiting == 2 and getattr(self, "_h3_last_full", False)
-            if pair or waiting >= decision.max_batch or now >= decision.deadline:
-                self._h3_last_full = waiting >= decision.max_batch
+        if waiting >= decision.max_batch:
+            self._h3_last_full = True
+            return True
+
+        window = getattr(self, '_h3_window', None)
+        extended_wait = window is not None and window[0] is decision
+        deadline = window[1] if extended_wait else decision.deadline
+        if waiting == 2 and getattr(self, '_h3_last_full', False):
+            if smart:
+                self._h3_last_full = False
                 return True
-            return False
-        return waiting >= decision.max_batch or now >= decision.deadline
+            if pair_ms > 0:
+                if extended_wait:
+                    deadline = window[2]
+                else:
+                    base_ms = int(os.getenv('H3_WAVE_WAIT_MS', '250'))
+                    deadline += (pair_ms - base_ms) / 1000
+        if now >= deadline:
+            self._h3_last_full = False
+            return True
+        return False
 
     end._h3 = True
     cls.should_end_admission_wait = end

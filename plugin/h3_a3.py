@@ -174,6 +174,8 @@ def row_assembler(native, blend):
 
 
 def register():
+    from nfs_prefetch import install_nfs_prefetch
+    install_nfs_prefetch()
     from vllm_omni.diffusion.models.minimax_h3 import encoder, image_vae
 
     if int(os.getenv("H3_WAVE", "1")) >= 2:

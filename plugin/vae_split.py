@@ -1,5 +1,7 @@
 """Keep native eight-image linear shapes inside a 32-tile VAE decode."""
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 import os
 import threading
 import weakref
@@ -37,7 +39,7 @@ def _native_linears(source, owner, device):
         return None
     decoder = owner.decoder
     if (type(decoder) is not getattr(source, "_ViT2dDecoder", None)
-            or "forward" in decoder.__dict__ or decoder.patch_size != 16
+            or decoder.patch_size != 16
             or tuple(decoder.register_tokens.shape) != (1, 4, 1024)
             or len(decoder.transformer_blocks) != 24
             or type(owner.post_quant_conv) is not nn.Conv2d
@@ -48,6 +50,11 @@ def _native_linears(source, owner, device):
             or conv.padding != (0, 0) or conv.dilation != (1, 1) or conv.groups != 1):
         return None
     fused = os.getenv("H3_VAE_FUSION") == "1" and getattr(decoder, "_h3_vae_fusion", False)
+    # Only the full-batch fusion wrapper may replace decoder.forward.
+    if "forward" in decoder.__dict__ and not (
+            fused and os.getenv("H3_VAE_FULL_BATCH") == "1"
+            and decoder.forward is getattr(decoder, "_h3_fused_forward", None)):
+        return None
     for root in (conv, decoder):
         for module in root.modules():
             if module.training or module._forward_hooks:
@@ -228,3 +235,29 @@ def split_linear_decode(source, tiles, fn, chunk, batch):
             stats = f"linears={len(linears)} calls={sum(request.calls.values())} chunks={request.chunks}"
         print(f"[H3] VAE split linear: tiles=441 outer={','.join(map(str, request.batches))} "
               f"{stats} hit={int(hit)} fallback={int(request.fallback)}", flush=True)
+
+
+local_owner = ContextVar("h3_local_vae", default=None)
+
+
+def local_tiles(source):
+    """Handle group-free wave images inside the normal TP2 wrapper."""
+    from dual_die import decode_batch
+    native = source._run_tiles
+
+    @wraps(native)
+    def run(tiles, fn, group):
+        owner = local_owner.get()
+        if (group is not None or owner is None or len(tiles) != 441
+                or getattr(fn, "__self__", None) is not owner
+                or getattr(fn, "__name__", None) != "_decode_tile"):
+            return native(tiles, fn, group)
+        # Match the two rank-local sequences, including their 29/28 tails.
+        result = [None] * len(tiles)
+        with split_linear_decode(source, tiles, fn, 32, 8) as (decode, batch):
+            print(f"[H3] local VAE tiles=441 batch={batch}", flush=True)
+            for parity in (0, 1):
+                result[parity::2] = decode_batch(tiles[parity::2], decode, batch)
+        return result
+
+    return run

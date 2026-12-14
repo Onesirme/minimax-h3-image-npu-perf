@@ -1,10 +1,15 @@
 // Queue on the caller's NPU stream. No Python objects cross into the worker.
 #include <Python.h>
+#include <acl/acl.h>
+#include <acl/acl_rt.h>
+#include <torch/extension.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include <torch/csrc/autograd/python_variable.h>
 #include <array>
+#include <cstdint>
 #include <stdexcept>
+#include <string>
 
 using Ptr = uint8_t*;
 using at_npu::native::OpCommand;
@@ -67,7 +72,6 @@ static PyObject* queued_gate(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-
 static PyObject* queued_gate_p2p(PyObject*, PyObject* args) {
     int cores, rows, step, gs, hs, ss;
     float eps;
@@ -85,6 +89,25 @@ static PyObject* queued_gate_p2p(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+static PyObject* queued_gate_p2p_peer(PyObject*, PyObject* args) {
+    int cores, rows, step, gs, hs, ss;
+    float eps;
+    PyObject* ts;
+    unsigned long long peer_ptr_u64 = 0;
+    if (!PyArg_ParseTuple(args, "iOKiifiii", &cores, &ts, &peer_ptr_u64, &rows, &step, &eps, &gs, &hs, &ss))
+        return nullptr;
+    const Args<9> a(ts);
+    const auto p = a.ptr;
+    Ptr peer_ptr = reinterpret_cast<Ptr>(peer_ptr_u64);
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    OpCommand::RunOpApi("H3GateP2PPeer", [cores, stream, p, peer_ptr, rows, step, eps, gs, hs, ss]() -> int {
+        gate_p2p(cores, stream, p[0], p[1], p[2], peer_ptr, p[3], p[4], p[5], p[6], p[7], p[8],
+                 rows, step, eps, gs, hs, ss);
+        return 0;
+    });
+    Py_RETURN_NONE;
+}
+
 static PyObject* queued_unpack(PyObject*, PyObject* args) {
     int cores, total, pad;
     PyObject* ts;
@@ -95,6 +118,156 @@ static PyObject* queued_unpack(PyObject*, PyObject* args) {
     OpCommand::RunOpApi("H3LaserUnpack", [cores, stream, p, total, pad]() -> int {
         unpack(cores, stream, p[0], p[1], total, pad);
         return 0;
+    });
+    Py_RETURN_NONE;
+}
+
+static PyObject* can_access_peer(PyObject*, PyObject* args) {
+    int dev_id = 0, peer_dev = 0;
+    if (!PyArg_ParseTuple(args, "ii", &dev_id, &peer_dev)) return nullptr;
+    int32_t can = 0;
+    aclError rc = aclrtDeviceCanAccessPeer(&can, dev_id, peer_dev);
+    return PyLong_FromLong((rc == ACL_SUCCESS && can != 0) ? 1 : 0);
+}
+
+static PyObject* enable_peer_access(PyObject*, PyObject* args) {
+    int peer_dev = 0;
+    if (!PyArg_ParseTuple(args, "i", &peer_dev)) return nullptr;
+    aclError rc = aclrtDeviceEnablePeerAccess(peer_dev, 0);
+    return PyLong_FromLong(static_cast<long>(rc));
+}
+
+static PyObject* alloc_ipc_bf16(PyObject*, PyObject* args) {
+    long long rows = 0, cols = 0;
+    int dev_id = 0, use_sio = 1;
+    if (!PyArg_ParseTuple(args, "LLii", &rows, &cols, &dev_id, &use_sio)) return nullptr;
+    if (rows <= 0 || cols <= 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be positive");
+        return nullptr;
+    }
+    size_t nbytes = static_cast<size_t>(rows) * static_cast<size_t>(cols) * 2ULL;
+    void* ptr = nullptr;
+    aclError rc = aclrtMalloc(&ptr, nbytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (rc != ACL_SUCCESS || !ptr) {
+        PyErr_Format(PyExc_RuntimeError, "aclrtMalloc(%zu) failed rc=%d", nbytes, static_cast<int>(rc));
+        return nullptr;
+    }
+    char key[128] = {0};
+    rc = aclrtIpcMemGetExportKey(ptr, nbytes, key, sizeof(key),
+                                 ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION);
+    if (rc != ACL_SUCCESS) {
+        aclrtFree(ptr);
+        PyErr_Format(PyExc_RuntimeError, "aclrtIpcMemGetExportKey failed rc=%d", static_cast<int>(rc));
+        return nullptr;
+    }
+    int attr_rc = 0;
+    if (use_sio) {
+        attr_rc = static_cast<int>(aclrtIpcMemSetAttr(
+            key, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_SIO));
+    }
+    auto opts = torch::TensorOptions()
+                    .dtype(at::kBFloat16)
+                    .device(c10::Device(c10::DeviceType::PrivateUse1, dev_id));
+    std::string key_copy(key);
+    at::Tensor t = torch::from_blob(
+        ptr, {rows, cols},
+        [key_copy](void* p) {
+            if (p != nullptr) {
+                aclrtIpcMemClose(key_copy.c_str());
+                aclrtFree(p);
+            }
+        },
+        opts);
+    PyObject* py_t = THPVariable_Wrap(t);
+    PyObject* py_k = PyUnicode_FromString(key);
+    PyObject* py_arc = PyLong_FromLong(attr_rc);
+    PyObject* tup = PyTuple_Pack(3, py_t, py_k, py_arc);
+    Py_DECREF(py_t);
+    Py_DECREF(py_k);
+    Py_DECREF(py_arc);
+    return tup;
+}
+
+static PyObject* import_ipc_mem(PyObject*, PyObject* args) {
+    const char* key = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &key)) return nullptr;
+    void* peer_ptr = nullptr;
+    aclError rc = aclrtIpcMemImportByKey(&peer_ptr, key, ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS);
+    if (rc != ACL_SUCCESS || !peer_ptr) {
+        PyErr_Format(PyExc_RuntimeError, "aclrtIpcMemImportByKey failed rc=%d", static_cast<int>(rc));
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(reinterpret_cast<unsigned long long>(peer_ptr));
+}
+
+static PyObject* close_ipc_mem(PyObject*, PyObject* args) {
+    const char* key = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &key)) return nullptr;
+    aclrtIpcMemClose(key);
+    Py_RETURN_NONE;
+}
+
+static PyObject* create_export_notify(PyObject*, PyObject*) {
+    aclrtNotify n = nullptr;
+    aclError rc = aclrtCreateNotify(&n, 0);
+    if (rc != ACL_SUCCESS || !n) {
+        PyErr_Format(PyExc_RuntimeError, "aclrtCreateNotify failed rc=%d", static_cast<int>(rc));
+        return nullptr;
+    }
+    char key[128] = {0};
+    rc = aclrtNotifyGetExportKey(n, key, sizeof(key), ACL_RT_NOTIFY_EXPORT_FLAG_DISABLE_PID_VALIDATION);
+    if (rc != ACL_SUCCESS) {
+        aclrtDestroyNotify(n);
+        PyErr_Format(PyExc_RuntimeError, "aclrtNotifyGetExportKey failed rc=%d", static_cast<int>(rc));
+        return nullptr;
+    }
+    PyObject* py_h = PyLong_FromUnsignedLongLong(reinterpret_cast<unsigned long long>(n));
+    PyObject* py_k = PyUnicode_FromString(key);
+    PyObject* tup = PyTuple_Pack(2, py_h, py_k);
+    Py_DECREF(py_h);
+    Py_DECREF(py_k);
+    return tup;
+}
+
+static PyObject* import_notify(PyObject*, PyObject* args) {
+    const char* key = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &key)) return nullptr;
+    aclrtNotify n = nullptr;
+    aclError rc = aclrtNotifyImportByKey(&n, key, ACL_RT_NOTIFY_IMPORT_FLAG_ENABLE_PEER_ACCESS);
+    if (rc != ACL_SUCCESS || !n) {
+        PyErr_Format(PyExc_RuntimeError, "aclrtNotifyImportByKey failed rc=%d", static_cast<int>(rc));
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(reinterpret_cast<unsigned long long>(n));
+}
+
+static PyObject* destroy_notify(PyObject*, PyObject* args) {
+    unsigned long long h = 0;
+    if (!PyArg_ParseTuple(args, "K", &h)) return nullptr;
+    if (h != 0) {
+        aclrtDestroyNotify(reinterpret_cast<aclrtNotify>(h));
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject* queued_record_notify(PyObject*, PyObject* args) {
+    unsigned long long h = 0;
+    if (!PyArg_ParseTuple(args, "K", &h)) return nullptr;
+    auto n = reinterpret_cast<aclrtNotify>(h);
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    OpCommand::RunOpApi("H3RecNotify", [n, stream]() -> int {
+        return static_cast<int>(aclrtRecordNotify(n, stream));
+    });
+    Py_RETURN_NONE;
+}
+
+static PyObject* queued_wait_notify(PyObject*, PyObject* args) {
+    unsigned long long h = 0;
+    if (!PyArg_ParseTuple(args, "K", &h)) return nullptr;
+    auto n = reinterpret_cast<aclrtNotify>(h);
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    OpCommand::RunOpApi("H3WaitNotify", [n, stream]() -> int {
+        return static_cast<int>(aclrtWaitAndResetNotify(n, stream, 0));
     });
     Py_RETURN_NONE;
 }
@@ -130,7 +303,18 @@ static PyMethodDef methods[] = {
     {"queued_pack", checked<queued_pack>, METH_VARARGS, nullptr},
     {"queued_gate", checked<queued_gate>, METH_VARARGS, nullptr},
     {"queued_gate_p2p", checked<queued_gate_p2p>, METH_VARARGS, nullptr},
+    {"queued_gate_p2p_peer", checked<queued_gate_p2p_peer>, METH_VARARGS, nullptr},
     {"queued_unpack", checked<queued_unpack>, METH_VARARGS, nullptr},
+    {"can_access_peer", checked<can_access_peer>, METH_VARARGS, nullptr},
+    {"enable_peer_access", checked<enable_peer_access>, METH_VARARGS, nullptr},
+    {"alloc_ipc_bf16", checked<alloc_ipc_bf16>, METH_VARARGS, nullptr},
+    {"import_ipc_mem", checked<import_ipc_mem>, METH_VARARGS, nullptr},
+    {"close_ipc_mem", checked<close_ipc_mem>, METH_VARARGS, nullptr},
+    {"create_export_notify", checked<create_export_notify>, METH_NOARGS, nullptr},
+    {"import_notify", checked<import_notify>, METH_VARARGS, nullptr},
+    {"destroy_notify", checked<destroy_notify>, METH_VARARGS, nullptr},
+    {"queued_record_notify", checked<queued_record_notify>, METH_VARARGS, nullptr},
+    {"queued_wait_notify", checked<queued_wait_notify>, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}
 };
 static PyModuleDef mod = {PyModuleDef_HEAD_INIT, "_h3_ascendc_ext", nullptr, -1, methods};

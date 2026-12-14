@@ -18,6 +18,69 @@ _RESPONSE = {"created", "data", "output_format", "size", "cot_output", "metrics"
 _IMAGE = {"b64_json", "url", "revised_prompt"}
 
 
+def _release(stash):
+    while stash:
+        _, (_, release) = stash.popitem()
+        release()
+
+
+def _restore(result, stash):
+    data = result.get("data") if isinstance(result, dict) else getattr(result, "data", None)
+    for item in data or ():
+        key = item.get("b64_json") if isinstance(item, dict) else getattr(item, "b64_json", None)
+        if type(key) is str and key in stash:
+            value = str(stash[key][0], "ascii")
+            if isinstance(item, dict):
+                item["b64_json"] = value
+            else:
+                item.b64_json = value
+
+
+class _Framed(Response):
+    def __init__(self, parts, stash):
+        super().__init__(media_type="application/json")
+        self.headers["content-length"] = str(sum(map(len, parts)))
+        self.parts = parts
+        self.stash = stash
+
+    def close(self):
+        self.parts.clear()
+        _release(self.stash)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await send({"type": "http.response.start", "status": self.status_code,
+                        "headers": self.raw_headers})
+            for i, part in enumerate(self.parts):
+                # Keep the transport's export separate from the builder's lease.
+                await send({"type": "http.response.body",
+                            "body": part[:] if isinstance(part, memoryview) else part,
+                            "more_body": i + 1 < len(self.parts)})
+        finally:
+            self.close()
+        if self.background is not None:
+            await self.background()
+
+
+def _frame(payload, stash):
+    keys = [item["b64_json"] for item in payload["data"]]
+    if len(keys) != len(stash) or set(keys) != stash.keys():
+        return None
+    meta = orjson.dumps(payload)
+    parts = []
+    pos = 0
+    for key in keys:
+        marker = b'"' + key.encode("ascii") + b'"'
+        start = meta.find(marker, pos)
+        if start < 0 or meta.count(marker) != 1:
+            return None
+        parts.extend((meta[pos:start + 1], stash[key][0]))
+        pos = start + len(marker) - 1
+    parts.append(meta[pos:])
+    return _Framed(parts, stash)
+
+
+
 def _known(obj, model, allowed):
     return (type(obj) is model and not obj.model_extra
             and model.model_fields.keys() <= allowed and vars(obj).keys() <= allowed)
@@ -27,7 +90,7 @@ def _valid(value):
     return type(value) is str and bool(value) and value.isascii()
 
 
-def serialize(response, model, image):
+def serialize(response, model, image, stash=None):
     """Pass unrecognized schemas and file responses back to the native handler."""
     if (orjson is None or not _known(response, model, _RESPONSE)
             or type(response.created) is not int or type(response.data) is not list or not response.data):
@@ -43,6 +106,9 @@ def serialize(response, model, image):
             fields = item.model_dump(mode="json", exclude={"b64_json"})
             fields["b64_json"] = item.b64_json
             payload["data"].append(fields)
+        if stash:
+            framed = _frame(payload, stash)
+            return response if framed is None else framed
         return Response(content=orjson.dumps(payload), media_type="application/json")
     except (TypeError, ValueError, OverflowError):
         return response
@@ -77,7 +143,17 @@ class _Postprocess(Response):
 
     async def __call__(self, scope, receive, send):
         render_image, self.render_image = self.render_image, None
-        response = await asyncio.get_running_loop().run_in_executor(self.pool, render_image)
+        future = asyncio.get_running_loop().run_in_executor(self.pool, render_image)
+        try:
+            response = await asyncio.shield(future)
+        except asyncio.CancelledError:
+            def discard(done):
+                if not done.cancelled() and done.exception() is None:
+                    value = done.result()
+                    if isinstance(value, _Framed):
+                        value.close()
+            future.add_done_callback(discard)
+            raise
         del render_image
         response.raw_headers.extend(h for h in self.raw_headers if h[0] != b"content-length")
         if self.background is not None:
@@ -99,15 +175,32 @@ def install(server):
         print(f"[H3] async_postproc workers={workers}", flush=True)
 
     def render(*args, **kwargs):
-        result = build(*args, **kwargs)
-        if os.getenv("H3_FAST_JSON") != "1":
-            return result
-        start = perf_counter()
-        encoded = serialize(result, server.ImageGenerationResponse, server.ImageData)
-        if encoded is not result:
-            print(f"[H3] fast_json images={len(result.data)} bytes={len(encoded.body)} "
+        if os.getenv("H3_FAST_JSON") != "1" or orjson is None:
+            return build(*args, **kwargs)
+        if __package__:
+            from .direct_png import _raw_b64_stash
+        else:
+            from direct_png import _raw_b64_stash
+        stash = {}
+        try:
+            token = _raw_b64_stash.set(stash)
+            try:
+                result = build(*args, **kwargs)
+            finally:
+                _raw_b64_stash.reset(token)
+            start = perf_counter()
+            encoded = serialize(result, server.ImageGenerationResponse, server.ImageData, stash)
+            if encoded is result:
+                if stash:
+                    _restore(result, stash)
+                return result
+            print(f"[H3] fast_json images={len(result.data)} bytes={encoded.headers['content-length']} "
                   f"json_ms={(perf_counter()-start)*1000:.3f}", flush=True)
-        return encoded
+            if isinstance(encoded, _Framed):
+                stash = {}
+            return encoded
+        finally:
+            _release(stash)
 
     def render_response(*args, **kwargs):
         # The stock JSON helper passes already encoded responses through.
