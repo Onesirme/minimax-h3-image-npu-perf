@@ -127,8 +127,14 @@ def _install_block(block):
         if not _supported(x, rope) or w1.device != x.device:
             return native(x, rope)
         x = x + _attention(block.attn, _rms(x, w1), rope, project) * block.scale1
-        gate, up = block.ff.w1(_rms(x, w2)).chunk(2, dim=-1)
-        return x + project(block.ff.w2, F.silu(gate).mul_(up)) * block.scale2
+        hidden = block.ff.w1(_rms(x, w2))
+        if x.device.type == "npu" and os.getenv("H3_VAE_SWIGLU", "1") == "1":
+            import torch_npu
+            hidden = torch_npu.npu_swiglu(hidden, -1)
+        else:
+            gate, up = hidden.chunk(2, dim=-1)
+            hidden = F.silu(gate).mul_(up)
+        return x + project(block.ff.w2, hidden) * block.scale2
 
     block._h3_fused_forward = forward
     block.forward = forward

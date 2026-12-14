@@ -45,8 +45,17 @@ class StepTable:
             self.entries.clear()
             self.used = 0
             self.signature = signature
-        key = (self.digest(embedding), embedding.device, self.cache._numerical_settings(embedding.device.type))
+        settings = self.cache._numerical_settings(embedding.device.type)
+        key = (self.digest(embedding), embedding.device, settings)
         rows = self.entries.get(key)
+        # Native AdaLN flattens the batch and modality axes with view().
+        # Materialize contiguous rows only if every exact single-row key hits.
+        if rows is None and embedding.ndim == 2 and len(embedding) > 1:
+            singles = [self.entries.get((self.digest(row), embedding.device, settings))
+                       for row in embedding.split(1)]
+            if all(entry is not None for entry in singles):
+                rows = {name: torch.cat([entry[name] for entry in singles], dim=0)
+                        for name in self.layers}
         if self.vote(rows is not None, embedding.device):
             self.hits += 1
         else:

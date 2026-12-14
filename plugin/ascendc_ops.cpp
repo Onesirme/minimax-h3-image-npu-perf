@@ -1,0 +1,225 @@
+#include "kernel_operator.h"
+#include "acl/acl_rt.h"
+using namespace AscendC;
+using B = bfloat16_t;
+constexpr int H = 5376, D = 128, W = 3584;
+#define GM(name,ptr,type) GlobalTensor<type> name; name.SetGlobalBuffer((__gm__ type*)ptr)
+#define F32(dst,src,n) Cast(dst,src,RoundMode::CAST_NONE,n)
+#define BF(dst,src,n) Cast(dst,src,RoundMode::CAST_RINT,n)
+
+extern "C" __global__ __aicore__ void H3GateNorm5376(
+    GM_ADDR r, GM_ADDR g, GM_ADDR b, GM_ADDR w, GM_ADDR h, GM_ADDR s,
+    GM_ADDR i, GM_ADDR o, GM_ADDR y, int rows, int step, float eps, int gs, int hs, int ss) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(R,r,B); GM(G,g,B); GM(A,b,B); GM(L,w,B); GM(T,h,B); GM(S,s,B);
+    GM(I,i,int32_t); GM(O,o,B); GM(Y,y,B);
+    TPipe p;
+    TQue<QuePosition::VECIN,2> in;
+    TQue<QuePosition::VECOUT,2> out;
+    TBuf<QuePosition::VECCALC> buf;
+    p.InitBuffer(in,2,2*H*2);
+    p.InitBuffer(out,2,2*H*2);
+    constexpr int Padded = 8192;
+    p.InitBuffer(buf,(H+Padded+512)*4);
+    auto x=buf.Get<float>(), f=x[H], tmp=x[H+Padded];
+    // Only f[0:H] is overwritten in the loop. Match the Triton FP32 sum width.
+    Duplicate(f[H],0.0f,Padded-H);
+    TBuf<QuePosition::VECCALC> weights;
+    p.InitBuffer(weights,H*4);
+    auto wf=weights.Get<float>();
+    TBuf<QuePosition::VECIN> cache;
+    p.InitBuffer(cache,3*H*2);
+    auto gts=cache.Get<B>();
+    int last_idx=-1;
+    auto vs=p.FetchEventID(HardEvent::V_S);
+    auto raw=in.AllocTensor<B>();
+    DataCopy(raw,L,H);
+    in.EnQue(raw);
+    auto weight=in.DeQue<B>();
+    F32(wf,weight,H);
+    in.FreeTensor(weight);
+    int stride=GetBlockNum();
+    for(int t=GetBlockIdx();t<rows+stride;t+=stride) {
+        if(t<rows) {
+            auto a=in.AllocTensor<B>();
+            DataCopy(a,R[t*H],H); DataCopy(a[H],A[t*H],H);
+            in.EnQue(a);
+        }
+        if(t<stride) continue;
+        // Use the dequeued row's index, independent of the prefetched row.
+        int off=(t-stride)*H;
+        // A3 is little-endian. For int64 indices step=2 selects the low word.
+        int cur_idx=I.GetValue((t-stride)*step);
+        if(cur_idx!=last_idx) {
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(gts,G[cur_idx*gs],H);
+            DataCopy(gts[H],T[cur_idx*hs],H);
+            DataCopy(gts[2*H],S[cur_idx*ss],H);
+            PipeBarrier<PIPE_ALL>();
+            last_idx=cur_idx;
+        }
+        auto a=in.DeQue<B>(), z=out.AllocTensor<B>();
+        F32(x,gts,H); F32(f,a[H],H);
+        Mul(x,x,f,H); F32(f,a,H); Add(x,x,f,H);
+        BF(z,x,H); F32(x,z,H);
+        Mul(f,x,x,H);
+        ReduceSum(tmp,f,tmp[8],Padded);
+        SetFlag<HardEvent::V_S>(vs);
+        WaitFlag<HardEvent::V_S>(vs);
+        float var=tmp.GetValue(0)*(1.0f/H);
+        float inv=1.0f/sqrt(var+eps);
+        Muls(x,x,inv,H); Mul(x,x,wf,H);
+        F32(f,gts[2*H],H); Adds(f,f,1.f,H); Mul(x,x,f,H);
+        F32(f,gts[H],H); Add(x,x,f,H); BF(z[H],x,H);
+        in.FreeTensor(a); out.EnQue(z);
+        auto res=out.DeQue<B>();
+        DataCopy(O[off],res,H); DataCopy(Y[off],res[H],H);
+        out.FreeTensor(res);
+    }
+}
+
+extern "C" __global__ __aicore__ void H3LaserUnpack(GM_ADDR src, GM_ADDR dst,
+                                                       int n,int pad) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(X,src,B); GM(Y,dst,B);
+    TPipe p;
+    TQue<QuePosition::VECIN,2> in;
+    TQue<QuePosition::VECOUT,2> out;
+    TBuf<QuePosition::VECCALC> buf;
+    constexpr int tile=32*D;
+    p.InitBuffer(in,2,tile*2); p.InitBuffer(out,2,tile*2); p.InitBuffer(buf,tile*4);
+    auto f=buf.Get<float>();
+    int stride=GetBlockNum(), end=28*((n+31)/32);
+    for(int j=GetBlockIdx();j<end+stride;j+=stride) {
+        if(j<end) {
+            auto a=in.AllocTensor<B>();
+            DataCopy(a,X[(j%28*pad+j/28*32)*D],tile);
+            in.EnQue(a);
+        }
+        if(j<stride) continue;
+        int k=j-stride,t=k/28*32;
+        auto a=in.DeQue<B>(), b=out.AllocTensor<B>();
+        F32(f,a,tile); Muls(f,f,256.f,tile); BF(b,f,tile);
+        in.FreeTensor(a); out.EnQue(b);
+        auto v=out.DeQue<B>();
+        DataCopyParams cfg{uint16_t(n-t<32?n-t:32),8,0,216};
+        DataCopy(Y[t*W+k%28*D],v,cfg);
+        out.FreeTensor(v);
+    }
+}
+
+extern "C" __global__ __aicore__ void H3QkvNormRopeLaserPack(
+    GM_ADDR packed, GM_ADDR qw, GM_ADDR kw, GM_ADDR table, GM_ADDR q,
+    GM_ADDR k, GM_ADDR v, int start,int count,int n,int used,int pad,float eps) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(X,packed,B); GM(QW,qw,B); GM(KW,kw,B); GM(T,table,B);
+    GM(Q,q,B); GM(K,k,B); GM(V,v,half);
+    TPipe p;
+    constexpr int Tile=32, Len=Tile*D, HalfTile=Tile*48;
+    TQue<QuePosition::VECIN,2> in;
+    TQue<QuePosition::VECOUT,2> out;
+    TBuf<QuePosition::VECCALC> buf;
+    p.InitBuffer(in,2,(3*Len+Tile*96)*2);
+    p.InitBuffer(out,2,3*Len*2);
+    p.InitBuffer(buf,(2*Len+Tile*96+2*D+Tile+4*HalfTile)*4);
+    auto f=buf.Get<float>(), sq=f[Len], cs=sq[Len], wt=cs[Tile*96];
+    auto inv=wt[2*D], ac=inv[Tile], bs=ac[HalfTile], bc=bs[HalfTile], as=bc[HalfTile];
+    auto vs=p.FetchEventID(HardEvent::V_S);
+    auto raw=in.AllocTensor<B>();
+    DataCopy(raw,QW,D); DataCopy(raw[D],KW,D);
+    in.EnQue(raw);
+    auto weights=in.DeQue<B>();
+    F32(wt,weights,2*D);
+    in.FreeTensor(weights);
+
+    int stride=GetBlockNum(), tasks=28*((count+Tile-1)/Tile);
+    int end=start+count, kvEnd=used<n?used:n;
+    for(int j=GetBlockIdx();j<tasks+stride;j+=stride) {
+        if(j<tasks) {
+            int t=start+j/28*Tile, h=j%28;
+            int limit=t+Tile<end?t+Tile:end;
+            int src=t*3*W+h*D;
+            auto a=in.AllocTensor<B>();
+            if(t<n) {
+                int rows=(limit<n?limit:n)-t;
+                DataCopyParams cfg{uint16_t(rows),8,664,0};
+                DataCopy(a,X[src],cfg);
+                DataCopy(a[3*Len],T[t*96],rows*96);
+                if(t<kvEnd) {
+                    cfg.blockCount=(limit<kvEnd?limit:kvEnd)-t;
+                    DataCopy(a[Len],X[src+W],cfg);
+                    DataCopy(a[2*Len],X[src+2*W],cfg);
+                }
+            }
+            in.EnQue(a);
+        }
+        if(j<stride) continue;
+        int task=j-stride, t=start+task/28*Tile, h=task%28;
+        int m=end-t<Tile?end-t:Tile;
+        int nq=t>=n?0:(n-t<m?n-t:m);
+        int nk=t>=kvEnd?0:(kvEnd-t<m?kvEnd-t:m);
+        auto b=in.DeQue<B>(), z=out.AllocTensor<B>();
+        if(nq) F32(cs,b[3*Len],nq*96);
+        for(int part=0;part<2;++part) {
+            int rows=part?nk:nq, size=rows*D;
+            auto dst=z[part*Len];
+            if(rows<m) Duplicate(dst[size].ReinterpretCast<half>(),half(0),(m-rows)*D);
+            if(!rows) continue;
+            F32(f,b[part*Len],size);
+            Mul(sq,f,f,size);
+            Add(sq,sq,sq[64],64,rows,BinaryRepeatParams{1,1,1,16,16,16});
+            WholeReduceSum(inv,sq,64,rows,1,1,16);
+            Muls(inv,inv,1.0f/D,rows); Adds(inv,inv,eps,rows);
+            Sqrt(inv,inv,rows); Duplicate(sq,1.0f,rows);
+            Div(inv,sq,inv,rows);
+            SetFlag<HardEvent::V_S>(vs);
+            WaitFlag<HardEvent::V_S>(vs);
+            for(int r=0;r<rows;++r) {
+                Muls(f[r*D],f[r*D],inv.GetValue(r),D);
+            }
+            BinaryRepeatParams gamma{1,1,1,16,16,0};
+            Mul(f,f,wt[part*D],64,rows,gamma);
+            Mul(f[64],f[64],wt[part*D+64],64,rows,gamma);
+            BF(dst,f,size); F32(f,dst,size);
+            // Strides in 32-byte blocks: 128D head, 96D table, 48D half.
+            BinaryRepeatParams rot{1,1,1,6,16,12}, combine{1,1,1,16,6,6};
+            Mul(ac,f,cs,48,rows,rot); Mul(bs,f[48],cs[48],48,rows,rot);
+            Mul(bc,f[48],cs,48,rows,rot); Mul(as,f,cs[48],48,rows,rot);
+            Sub(f,ac,bs,48,rows,combine); Add(f[48],bc,as,48,rows,combine);
+            Muls(f,f,0.00390625f,size); BF(dst,f,size);
+        }
+        auto values=z[2*Len].ReinterpretCast<half>();
+        if(nk) {
+            F32(f,b[2*Len],nk*D);
+            Muls(f,f,0.00390625f,nk*D);
+            Cast(values,f,RoundMode::CAST_RINT,nk*D);
+        }
+        if(nk<m) Duplicate(values[nk*D],half(0),(m-nk)*D);
+        in.FreeTensor(b); out.EnQue(z);
+        auto res=out.DeQue<B>();
+        int off=(h*pad+t)*D;
+        DataCopy(Q[off],res,m*D);
+        DataCopy(K[off],res[Len],m*D);
+        DataCopy(V[off],res[2*Len].ReinterpretCast<half>(),m*D);
+        out.FreeTensor(res);
+    }
+}
+
+extern "C" int aiv() {
+    int dev;
+    int64_t cores=0;
+    if(aclrtGetDevice(&dev) || aclrtGetDeviceInfo(dev,ACL_DEV_ATTR_VECTOR_CORE_NUM,&cores)) return 0;
+    return cores;
+}
+#define LAUNCH(n) <<<n,nullptr,stream>>>
+extern "C" void gate(int n,void* stream,uint8_t*r,uint8_t*g,uint8_t*b,uint8_t*w,
+    uint8_t*h,uint8_t*s,uint8_t*i,uint8_t*o,uint8_t*y,int rows,int step,float eps,int gs,int hs,int ss) {
+    H3GateNorm5376 LAUNCH(n) (r,g,b,w,h,s,i,o,y,rows,step,eps,gs,hs,ss);
+}
+extern "C" void pack(int n,void* stream,uint8_t*x,uint8_t*qw,uint8_t*kw,uint8_t*t,
+    uint8_t*q,uint8_t*k,uint8_t*v,int start,int count,int total,int used,int pad,float eps) {
+    H3QkvNormRopeLaserPack LAUNCH(n) (x,qw,kw,t,q,k,v,start,count,total,used,pad,eps);
+}
+extern "C" void unpack(int n,void* stream,uint8_t*x,uint8_t*y,int total,int pad) {
+    H3LaserUnpack LAUNCH(n) (x,y,total,pad);
+}

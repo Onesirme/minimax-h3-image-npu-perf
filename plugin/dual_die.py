@@ -1,4 +1,5 @@
 """TP2 transport optimizations for the Ascend MiniMax-H3-Image pipeline."""
+from contextvars import ContextVar
 from functools import wraps
 import os
 
@@ -78,8 +79,25 @@ def ensure_layout(self):
             self._h3_table = install_table(self.transformer)
             torch.npu.empty_cache()
         count = 0
+        fused_fc1 = fused_qkv = 0
+        use_qkv = (laser_io and dit_rope and os.getenv("H3_CATLASS_QKV_PACK") == "1"
+                   and os.getenv("H3_QKV_PACK_FUSE") == "1" and os.getenv("H3_SP_HALF") != "1")
+        if use_qkv:
+            import catlass_qkv
         for block in self.transformer.blocks:
+            packed_qkv = use_qkv and catlass_qkv.install(block.attn)
+            fused_qkv += int(packed_qkv)
+            fused = False
+            if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
+                from catlass_fc1 import install
+                fused = install(block.mlp)
+                fused_fc1 += int(fused)
+            if not fused and os.getenv("H3_PAD_256") == "1":
+                from pad256 import wrap_fc1
+                wrap_fc1(block.mlp.fc1)
             for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                if (fused and layer is block.mlp.fc1) or (packed_qkv and layer is block.attn.qkv_proj):
+                    continue
                 w = layer.weight
                 if (w.device.type != "npu" or w.dtype != torch.bfloat16 or w.ndim != 2
                         or torch_npu.get_npu_format(w) == 29):
@@ -98,10 +116,13 @@ def ensure_layout(self):
             self._h3_table.prefill(self.transformer.time_embedder, minimax_h3_image_run_sigmas(self.pdd_sigmas),
                                    self.device)
         self._h3_nz_ready = True
-        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights", flush=True)
+        print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights "
+              f"(CATLASS FC1+SwiGLU={fused_fc1}, CATLASS QKV+Pack={fused_qkv})", flush=True)
 
 
 def prepare_dit_layout(pipeline):
+    from shm_ring import install_shm_ring
+    install_shm_ring()
     """Store only frozen DiT projection weights in Ascend's lossless blocked layout."""
     original = pipeline._denoise
     if getattr(original, "_h3_nz", False):
@@ -114,6 +135,8 @@ def prepare_dit_layout(pipeline):
         table = getattr(self, "_h3_table", None)
         if table is not None:
             table.finish()
+        from tp_overlap import maybe_trim_reserved
+        maybe_trim_reserved(getattr(self, "_dit_rank", -1), "post_denoise", limit_gib=52.0)
         return result
     denoise._h3_nz = True
     pipeline._denoise = denoise
@@ -137,11 +160,19 @@ def decode_batch(tiles, fn, batch):
     return outputs
 
 
+wave_p2p = ContextVar('wave_p2p', default=False)
+
+
+class TilesSent(Exception):
+    pass
+
+
 def tp2_tiles(vae, chunk, batch=1):
     """Overlap one TP2 gather with the next chunk of native tile decodes."""
     native = vae._run_tiles
 
     def transfer(tiles, fn, group, rank, batch):
+        p2p = wave_p2p.get()
         total = len(tiles)
         result = [None] * total
         pending = None
@@ -152,6 +183,11 @@ def tp2_tiles(vae, chunk, batch=1):
             # into result so no second copy of the gathered pixels is needed.
             work, send, recv, base, valid = job
             work.wait()
+            if p2p:
+                if rank == 0:
+                    result[base:base+valid:2] = send.unbind(0)
+                    result[base+1:base+valid:2] = recv[:valid//2].unbind(0)
+                return
             stride = send.shape[0]
             for i, tile in enumerate(recv.unbind(0)):
                 dst = 2 * (i % stride) + i // stride
@@ -180,6 +216,17 @@ def tp2_tiles(vae, chunk, batch=1):
                     previous, pending = pending, None
                     finish(previous)
                     del previous
+                if p2p:
+                    peer = vae.dist.get_global_rank(group, 1-rank)
+                    recv = None
+                    if rank == 0:
+                        with torch.inference_mode(False):
+                            recv = torch.empty_like(send)
+                        work = vae.dist.irecv(recv, src=peer, group=group)
+                    else:
+                        work = vae.dist.isend(send, dst=peer, group=group)
+                    pending = (work, send, recv, base, valid)
+                    continue
                 # Some backends complete the write on a thread outside
                 # inference mode. Allocate a normal destination for that write.
                 with torch.inference_mode(False):
@@ -189,6 +236,8 @@ def tp2_tiles(vae, chunk, batch=1):
         finally:
             if pending is not None:
                 finish(pending)
+        if p2p and rank == 1:
+            raise TilesSent
         return result
 
     @wraps(native)

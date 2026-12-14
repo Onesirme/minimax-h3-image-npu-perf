@@ -1,3 +1,4 @@
+import os
 """H3 Laser Attention I/O on A3. Keep the original dense MindIE-SD op."""
 
 import torch
@@ -41,6 +42,10 @@ def pack(x, used, dtype, block=32):
 def unpack(x, total, block=32):
     _, heads, padded, width = x.shape
     y = x.new_empty((1, total, heads, width), dtype=torch.bfloat16)
+    from ascendc_runtime import run
+    if (x.shape == (1, 28, padded, 128) and 0 < total <= padded and padded % 32 == 0
+            and run("unpack", (x, y), total, padded)):
+        return y
     _unpack[(heads * triton.cdiv(total, block),)](x, y, total, padded, heads, block)
     return y
 
@@ -57,8 +62,9 @@ def laser_prepacked(qh, kh, vh, total, used, scale, block=64):
     from mindiesd.layers import _custom_ops as ops
 
     padding = (-used) % 256 or 2**31 - 1
+    hp = os.getenv("H3_LASER_HP", "0") == "1"
     _, out = ops.laser_attention(
-        qh, kh, vh, None, None, None, scale * 65536, qh.shape[1], "BNSD", 1.0, padding, 1, True
+        qh, kh, vh, None, None, None, scale * 65536, qh.shape[1], "BNSD", 1.0, padding, 1, hp
     )
     if out.dtype != torch.bfloat16 or not out.is_contiguous():
         from mindiesd.layers.flash_attn.ascend_laser_attention import AscendLaserAttention
@@ -68,7 +74,7 @@ def laser_prepacked(qh, kh, vh, total, used, scale, block=64):
     return unpack(out, total, block)
 
 @triton.jit
-def _pack_v_chunk(X, Y, start, used, padded: tl.constexpr, BLOCK: tl.constexpr):
+def _pack_v_chunk(X, Y, start, used, padded, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     h = pid % 28
     t = start + (pid // 28) * BLOCK + tl.arange(0, BLOCK)

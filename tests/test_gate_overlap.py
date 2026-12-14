@@ -86,3 +86,26 @@ class GateOverlap(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+    def test_project_gated_p2p_waits_for_side(self):
+        from tp_overlap import p2p_chunks, project_gated_p2p
+
+        self.assertEqual(p2p_chunks(16528), 2)
+        self.assertEqual(p2p_chunks(33280), 3)
+        self.assertEqual(p2p_chunks(49664), 4)
+        x = torch.zeros(512, 4)
+        idx = torch.zeros(512, dtype=torch.int32)
+        args = (x, x[:1], x[0], x[:1], x[:1], idx, 1e-6)
+        main, side, wk = Mock(), Mock(), Mock()
+        side.__enter__ = Mock(return_value=side)
+        side.__exit__ = Mock(return_value=False)
+        swap = Mock(return_value=[wk])
+        scratch = {}
+        with patch.object(torch, "npu", NS(current_stream=lambda: main, stream=lambda s: s), create=True),                 patch.dict(sys.modules, gate_pad=NS(p2p_gate_into=Mock())):
+            project_gated_p2p(x, x[:4], swap, 2, args, side, scratch)
+            project_gated_p2p(x, x[:4], swap, 2, args, side, scratch)
+        self.assertEqual(swap.call_count, 4)
+        self.assertEqual(wk.wait.call_count, 4)
+        self.assertEqual(side.wait_stream.call_count, 2)
+        self.assertEqual(main.wait_stream.call_count, 2)

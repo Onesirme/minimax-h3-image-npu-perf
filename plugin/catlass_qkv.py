@@ -1,0 +1,144 @@
+"""Opt-in BF16 CATLASS QKV. Only the launcher builds the two shared objects."""
+import fcntl
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
+import tempfile
+
+_lib = None
+_seen = set()
+FLAG = 'H3_CATLASS_QKV_PACK'
+
+
+def load(build=False):
+    global _lib
+    if os.getenv(FLAG, '0') != '1':
+        return None
+    if _lib is not None:
+        return _lib
+    try:
+        root = Path(__file__).resolve().parent
+        cache = Path(os.getenv('H3_ASCENDC_CACHE', tempfile.gettempdir())) / 'r24'
+        files = [root / f for f in ('r24_build.sh', 'r24_qkv.cpp', 'r24_queue.cpp')]
+        headers = Path(os.getenv('H3_CATLASS_ROOT', str(root / 'third_party' / 'catlass'))) / 'include'
+        digest = hashlib.sha256(repr((sys.version, sys.prefix, os.getenv('ASCEND_HOME_PATH'),
+                                      str(headers))).encode())
+        for path in files + sorted(headers.rglob('*.hpp')):
+            digest.update(path.read_bytes())
+        bundle = cache / digest.hexdigest()
+        so = bundle / '_r24.so'
+        if build and not so.exists():
+            cache.mkdir(parents=True, exist_ok=True)
+            with bundle.with_suffix('.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not so.exists():
+                    import torch, torch_npu
+                    with tempfile.TemporaryDirectory(dir=cache) as d:
+                        stage = Path(d) / 'bundle'
+                        stage.mkdir()
+                        subprocess.run(['bash', str(files[0]), 'fused'], check=True, cwd=d,
+                                       env=dict(os.environ, TMPDIR=str(stage),
+                                           H3_PYTHON_INC=sysconfig.get_path('include'),
+                                           H3_TORCH_DIR=str(Path(torch.__file__).resolve().parent),
+                                           H3_TORCH_NPU_DIR=str(Path(torch_npu.__file__).resolve().parent)),
+                                       timeout=120)
+                        os.replace(stage, bundle)
+        import torch
+        spec = importlib.util.spec_from_file_location('_r24', so)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _lib = module
+        return module
+    except (ImportError, OSError, subprocess.SubprocessError) as error:
+        print(f'[H3] CATLASS QKV disabled: {error}', flush=True)
+        os.environ[FLAG] = '0'
+        return None
+
+
+def pack(w):
+    """Row-major [N,K] to CATLASS nZ [K/16,N/16,16,16]."""
+    n, k = w.shape
+    return w.view(n, k//16, 16).permute(1, 0, 2).contiguous().view(k//16, n//16, 16, 16)
+
+
+def unpack(w):
+    k1, n1 = w.shape[:2]
+    return w.view(k1, n1*16, 16).transpose(0, 1).contiguous().view(n1*16, k1*16)
+
+
+def install(attn):
+    """Install once on an inference shard used exclusively by the packed projection."""
+    import torch
+    import torch_npu
+    if hasattr(attn, '_h3_qkv_pack'):
+        return True
+    layer = attn.qkv_proj
+    w = layer.weight
+    if (w.device.type != 'npu' or w.dtype != torch.bfloat16 or w.shape != (10752, 5376)
+            or layer.bias is not None or getattr(layer, 'gather_output', False)):
+        return False
+    lib = load()
+    if lib is None:
+        return False
+    cores = lib.cores()
+    if cores <= 0:
+        return False
+    raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
+    w.data = pack(raw)
+
+    def project(x, table, requests, v_fp16=True):
+        """Input rows are concatenated unpadded requests (total, used, pad).
+        Q/K use Laser scaling. V is scaled FP16 for Laser or unscaled BF16.
+        Returns one tuple of contiguous [1,28,pad,128] views per request.
+        """
+        if not 1 <= len(requests) <= 3:
+            raise ValueError('expected one to three requests')
+        ends, totals, valid = [], [], []
+        m = 0
+        for total, used, pad in requests:
+            if not (0 < used <= total <= pad and pad % 128 == 0):
+                raise ValueError('invalid request boundaries')
+            m += pad
+            ends.append(m)
+            totals.append(total)
+            valid.append(used)
+        qw, kw = attn.q_norm.weight, attn.k_norm.weight
+        rows = sum(totals)
+        if (m > 98304 or x.shape != (rows, 5376) or table.shape != (rows, 96)
+                or qw.shape != (128,) or kw.shape != (128,)
+                or any(t.device != w.device or t.dtype != w.dtype or not t.is_contiguous()
+                       for t in (x, table, qw, kw))):
+            raise ValueError('invalid CATLASS QKV inputs')
+        if 'active' not in _seen:
+            print(f'[H3] CATLASS QKV+Pack active rows={rows} padded={m} cores={cores}', flush=True)
+            _seen.add('active')
+        missing = 3-len(ends)
+        meta = tuple(ends + [m]*missing + totals + [0]*missing + valid + [0]*missing)
+        q = x.new_empty((m*28, 128))
+        k = torch.empty_like(q)
+        v = torch.empty_like(q, dtype=torch.float16 if int(v_fp16) else torch.bfloat16)
+        ws = x.new_empty((cores, 2, 128, 256))
+        lib.launch((x, w, qw, kw, table, q, k, v, ws), meta,
+                   attn.q_norm.variance_epsilon, int(v_fp16))
+        return tuple(tuple(t[(end-pad)*28:end*28].view(1, 28, pad, 128)
+                           for t in (q, k, v)) for end, (_, _, pad) in zip(ends, requests))
+
+    def fallback(x):
+        # qkv_proj returns (projection, bias) even on the warmup path.
+        if 'fallback' not in _seen:
+            print(f'[H3] CATLASS QKV+Pack fallback shape={tuple(x.shape)}', flush=True)
+            _seen.add('fallback')
+        y = torch.mm(x.reshape(-1, 5376), unpack(w).t())
+        return y.view(*x.shape[:-1], 10752), None
+
+    layer.forward = fallback
+    attn._h3_qkv_pack = project
+    return True
+
+
+if __name__ == '__main__':
+    assert load(build=True) is not None

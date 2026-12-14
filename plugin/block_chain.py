@@ -18,7 +18,7 @@ def gate_impl(native, optimized):
             or not r.is_contiguous()
             or r.ndim != 2
             or r.shape[1] != 5376
-            or not 1 <= len(r) <= 65535
+            or not 1 <= len(r) <= 98304
             or w.shape != (5376,)
             or not w.is_contiguous()
             or b.shape != r.shape
@@ -40,7 +40,7 @@ class Prepared(tuple):
 
 def can_gate(x):
     return (not torch.is_grad_enabled() and x.device.type == "npu" and x.dtype == torch.bfloat16
-            and x.ndim == 2 and x.shape[1] == 5376 and 16384 <= len(x) <= 65535
+            and x.ndim == 2 and x.shape[1] == 5376 and 16384 <= len(x) <= 98304
             and x.is_contiguous())
 
 
@@ -86,6 +86,8 @@ def install_chain(model, ops):
     from tp_overlap import gate_enabled
     overlap = gate_enabled()
     side = torch.npu.Stream() if overlap else None
+
+    half = None
 
     def wrap(block, last, index):
         native = block.forward
@@ -157,6 +159,30 @@ def install_chain(model, ops):
             return x, gate2, h
 
         block.forward = streamed if overlap else run
+        normal = block.forward
+
+        @wraps(native)
+        def dispatch(x, *, t_emb, combined_indices, **attention):
+            nonlocal half
+            if enabled.get() and os.getenv('H3_SP_HALF') == '1':
+                from image_wave import _layout
+                from sp_half import Half, State, eligible
+                rows = len(combined_indices)
+                spans = (_layout.get() or {}).get(rows)
+                if isinstance(x, State) or (
+                    index == 0 and eligible(spans, rows) and can_gate(x)
+                    and attention.get('rope_table') is not None
+                    and all(getattr(b.attn, 'vdn', None) is None for b in model.blocks)
+                ):
+                    if half is None:
+                        from vllm.distributed import get_tp_group
+                        half = Half(get_tp_group().device_group)
+                        print(f'[H3] SP half rows={rows} requests={len(spans)}', flush=True)
+                    return half.layer(block, x, t_emb, combined_indices, attention['rope_table'],
+                                      spans, ops, gate_norm, last)
+            return normal(x, t_emb=t_emb, combined_indices=combined_indices, **attention)
+
+        block.forward = dispatch
 
     for i, block in enumerate(model.blocks):
         wrap(block, i == len(model.blocks) - 1, i)
