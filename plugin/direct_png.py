@@ -336,18 +336,53 @@ def patch_wait(cls):
     if os.getenv('H3_FULL_WAIT','1') != '1' or getattr(native,'_h3',False):
         return
 
+    from dataclasses import replace
+
+    pair_ms = int(os.getenv('H3_PAIR_WAIT_MS', '0'))
+    smart = os.getenv('H3_SMART_WAIT') == '1'
+    decide = getattr(cls, 'get_admission_wait_decision', None)
+    if decide is not None and not smart and pair_ms > 0:
+        @wraps(decide)
+        def extended(self, *, now, dp_concurrent=False):
+            decision = decide(self, now=now, dp_concurrent=dp_concurrent)
+            if (decision.should_wait and decision.max_batch == 3 and decision.deadline is not None
+                    and getattr(self, '_h3_last_full', False)):
+                # The engine also uses deadline to bound its condition wait.
+                # Keep it positive beyond the base window without changing the frozen decision.
+                pair_deadline = now + pair_ms / 1000
+                limit = replace(decision, deadline=max(decision.deadline, pair_deadline))
+                self._h3_window = (limit, decision.deadline, pair_deadline)
+                return limit
+            return decision
+
+        cls.get_admission_wait_decision = extended
+
     @wraps(native)
     def end(self, decision, *, now, stable_since):
         if decision.deadline is None or decision.max_batch != 3:
             return native(self, decision, now=now, stable_since=stable_since)
         waiting = self.num_waiting_requests()
-        if os.getenv("H3_SMART_WAIT") == "1":
-            pair = waiting == 2 and getattr(self, "_h3_last_full", False)
-            if pair or waiting >= decision.max_batch or now >= decision.deadline:
-                self._h3_last_full = waiting >= decision.max_batch
+        if waiting >= decision.max_batch:
+            self._h3_last_full = True
+            return True
+
+        window = getattr(self, '_h3_window', None)
+        extended_wait = window is not None and window[0] is decision
+        deadline = window[1] if extended_wait else decision.deadline
+        if waiting == 2 and getattr(self, '_h3_last_full', False):
+            if smart:
+                self._h3_last_full = False
                 return True
-            return False
-        return waiting >= decision.max_batch or now >= decision.deadline
+            if pair_ms > 0:
+                if extended_wait:
+                    deadline = window[2]
+                else:
+                    base_ms = int(os.getenv('H3_WAVE_WAIT_MS', '250'))
+                    deadline += (pair_ms - base_ms) / 1000
+        if now >= deadline:
+            self._h3_last_full = False
+            return True
+        return False
 
     end._h3 = True
     cls.should_end_admission_wait = end

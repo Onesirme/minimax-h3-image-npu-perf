@@ -163,3 +163,84 @@ def test_uvicorn(render):
             server.should_exit = True
             thread.join(10)
             assert not thread.is_alive()
+
+
+def _admission(monkeypatch, smart=False):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Decision:
+        deadline: float
+        max_batch: int = 3
+        should_wait: bool = True
+
+    class Scheduler:
+        def get_admission_wait_decision(self, *, now, dp_concurrent=False):
+            return Decision(now + .250)
+
+        def should_end_admission_wait(self, decision, *, now, stable_since):
+            raise AssertionError('unexpected native fallback')
+
+        def num_waiting_requests(self):
+            return self.count
+
+        def poll(self, decision, count, now):
+            self.count = count
+            return self.should_end_admission_wait(decision, now=now, stable_since=0)
+
+    monkeypatch.setenv('H3_FULL_WAIT', '1')
+    monkeypatch.setenv('H3_SMART_WAIT', '1' if smart else '0')
+    monkeypatch.setenv('H3_PAIR_WAIT_MS', '750')
+    png.patch_wait(Scheduler)
+    return Scheduler()
+
+
+def test_full_immediate(monkeypatch):
+    s = _admission(monkeypatch)
+    assert s.poll(s.get_admission_wait_decision(now=0), 3, 0)
+    assert s._h3_last_full
+
+
+def test_solo_after_full(monkeypatch):
+    s = _admission(monkeypatch)
+    s._h3_last_full = True
+    d = s.get_admission_wait_decision(now=0)
+    assert not s.poll(d, 1, .249)
+    assert s.poll(d, 1, .250)
+
+
+def test_pair_then_full(monkeypatch):
+    s = _admission(monkeypatch)
+    s._h3_last_full = True
+    d = s.get_admission_wait_decision(now=10)
+    assert d.deadline == 10.750
+    assert not s.poll(d, 2, 10.250)
+    assert not s.poll(d, 2, 10.449)
+    assert s.poll(d, 3, 10.450)
+    assert s._h3_last_full
+
+
+def test_pair_timeout_once(monkeypatch):
+    s = _admission(monkeypatch)
+    s._h3_last_full = True
+    d = s.get_admission_wait_decision(now=0)
+    assert not s.poll(d, 2, .749)
+    assert s.poll(d, 2, .750)
+    assert not s._h3_last_full
+    d = s.get_admission_wait_decision(now=1)
+    assert not s.poll(d, 2, 1.249)
+    assert s.poll(d, 2, 1.250)
+
+
+def test_smart_wait_override(monkeypatch):
+    s = _admission(monkeypatch, smart=True)
+    s._h3_last_full = True
+    assert s.poll(s.get_admission_wait_decision(now=0), 2, 0)
+    assert not s._h3_last_full
+
+
+def test_raw_part_slice_shares_storage():
+    part = memoryview(bytearray(67119803)).toreadonly()
+    chunk = part[:]
+    assert isinstance(chunk, memoryview)
+    assert chunk.obj is part.obj
