@@ -4,7 +4,7 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # Preserve the evaluator's working directory and relative --model-dir.
 export PYTHONDONTWRITEBYTECODE=1
 # launch.py selects wave=3 for TP2 and wave=1 otherwise.
-export H3_WAVE_WAIT_MS="${H3_WAVE_WAIT_MS-${H3_WAIT_MS-350}}"
+export H3_WAVE_WAIT_MS="${H3_WAVE_WAIT_MS-${H3_WAIT_MS-250}}"
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-1}"
 export H3_PAIR_TEXT="${H3_PAIR_TEXT-1}"
 export H3_TEXT_FUSION="${H3_TEXT_FUSION:-1}"
@@ -12,7 +12,7 @@ export H3_M12_FA="${H3_M12_FA:-1}"
 export H3_M12_MODE="${H3_M12_MODE:-35124}"
 export H3_VAE_SWIGLU="${H3_VAE_SWIGLU:-1}"
 export H3_SHM_RING="${H3_SHM_RING:-1}"
-export H3_SMART_WAIT="${H3_SMART_WAIT:-0}"
+export H3_SMART_WAIT="${H3_SMART_WAIT:-1}"
 export H3_FULL_WAIT="${H3_FULL_WAIT:-1}"
 export H3_P2P_GATE="${H3_P2P_GATE:-1}"
 export H3_ASCENDC_GATE_P2P="${H3_ASCENDC_GATE_P2P:-1}"
