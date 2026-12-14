@@ -8,9 +8,72 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**实验分支 `v0.8`** 基于 `v0.7`，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
+本方案面向单张昇腾 A3（双逻辑 Die、各 64 GiB HBM，动态兼容 `Ascend910_9362` 20-AIC/40-AIV 与 `Ascend910_9382` 24-AIC/48-AIV），基于参考镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 及官方挂载的 `MiniMax-H3-Image` 权重实现端到端离线推理加速。仓库不含任何模型权重、预生成图片或预编译产物。
 
-本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
+---
+
+## 合规声明与优化申报（对应赛题规则）
+
+- **严格遵守禁止行为边界**：
+  - 全部使用官方挂载权重，**零模型量化**（无权重量化、无激活动态量化、无算子内部临时量化）；
+  - **零有效计算省略**：严格执行完整 50 层 DiT × 6 步稠密去噪、完整 50 层 Qwen3-VL 文本编码与完整 4K VAE 解码，无稀疏注意力、无跳层/跳步、无 Token Drop、无跨步特征缓存；
+  - **零请求作弊与跨请求复用**：不识别 `session_id`/提示词/种子，每条请求均严格按各自 `seed` 使用 CPU 随机数生成器独立采样初始噪声并独立完成文本编码、去噪和解码，输出严格 `4096 × 4096` 无损 PNG（`50,339,652 B`）；
+  - 仅在初始化/首次执行时复用与具体请求完全无关的编译产物和固定常量（6 步固定时间表 `pdd_sigmas` 对应的 `StepTable` AdaLN 常量及 `(text_len, h, w)` 几何位置打包索引 `_PACKED_CACHE`）。
+
+### 1. 权重格式与布局转换说明（100% 运行时无损可复现）
+
+所有权重布局转换均在服务启动/首次前向时直接从官方挂载的 BF16 Safetensors 权重在内存中无损生成，不在磁盘保存任何转换后权重副本，评审方直接运行 `bash start.sh --model-dir <官方权重路径>` 即可完全复现：
+
+| 组件 | 转换方式 | 数值性质 | 源码位置 |
+| :--- | :--- | :--- | :--- |
+| DiT 50 层 200 个线性投影权重（QKV / Out / FC1 / FC2） | 从官方 BF16 ND 权重实时无损重排为昇腾 `FRACTAL_NZ` 及 CATLASS 分块布局 | 数值无损（`0-ULP`） | `plugin/dual_die.py`, `plugin/catlass_qkv.py`, `plugin/catlass_fc1.py` |
+| Qwen3-VL 50 层线性权重（`qkv_proj` / `o_proj` / `gate_up_proj` / `down_proj`） | 运行时调用 `torch_npu.npu_format_cast(..., 29)` 转为 `FRACTAL_NZ` | 数值无损（`0-ULP`） | `plugin/text_fusion.py` |
+| 4K VAE Decoder 24 块 98 个线性权重 | 运行时调用 `torch_npu.npu_format_cast(..., 29)` 转为 `FRACTAL_NZ` | 数值无损（`0-ULP`） | `plugin/vae_fusion.py` |
+
+### 2. 修改模块与实际计算精度 / 累加精度明细
+
+| 模块与文件 | 优化内容 | 实际计算精度与累加精度 | 对照基线数值验证 |
+| :--- | :--- | :--- | :--- |
+| **DiT QKV + QK-Norm + RoPE + Pack**<br>`plugin/r24_qkv.cpp`, `plugin/catlass_qkv.py` | CATLASS AIC+AIV 融合 4 合 1 算子（动态读取 `aicCoreNum`） | BF16 输入/权重、**FP32 L0C 累加**、**FP32 QK-Norm 与 RoPE**、BF16 输出（V 按 1/256 缩放转 FP16 供 Laser/M12 FA） | 与原生路径 `0-ULP` |
+| **DiT Dense FlashAttention (`M12 FA 35124`)**<br>`plugin/m12_fa.cpp`, `plugin/catlass_fa.py` | 纯 AscendC 完整稠密 3-Q 连续流水 FlashAttention（无稀疏，动态读取 `aicCoreNum`，直出 BSND） | 与参考镜像内置官方 `MindIE-SD ascend_laser_attention` 精度完全对齐：`Q/K` 为 **BF16**（×1/256）、`V` 为 **FP16**（×1/256）、`QK^T` 与 `PV` 矩阵乘均为 **FP32 L0C 累加**、在线全局 `max/sum/rescale` 与 `acc` 累加均为 **FP32**、块内 scores/probs/partial 为 **FP16**、最终输出 **BF16**（×256） | 可设 `H3_M12_FA=0` 回退镜像原生 LaserAttention，或 `H3_M12_FA=0 H3_LASER=0` 回退原生 BF16 FA |
+| **DiT FC1+SwiGLU & OutProj/FC2**<br>`plugin/m9_fc1.cpp`, `plugin/catlass_fc1.py` | CATLASS 纯 AIC NZ GEMM 与片上 SwiGLU 融合（动态读取 `aicCoreNum`） | BF16 输入/权重、**FP32 L0C 累加**、**FP32 SwiGLU**、BF16 输出 | 与原生 `torch.mm` 逐比特一致（`0-ULP`） |
+| **DiT TP2 通信与残差门控 (`M34d`)**<br>`plugin/ascendc_ops.cpp`, `plugin/ascendc_queue.cpp`, `plugin/tp_overlap.py` | 零拷贝 Direct Peer-HBM（`SIO=1`）+ CANN 硬件跨 Die Notify（`OpCommand::RunOpApi`）+ 融合 `H3GateP2P5376`（动态读取 `aiv()` 适配 40/48 AIV） | BF16 局部与对端读取、**FP32 跨卡求和 + FP32 残差门控 + FP32 RMSNorm + FP32 AdaLN 调制**、BF16 输出 | 双卡 `torch.equal=True`（`0-ULP`） |
+| **Qwen3-VL 文本编码加速**<br>`plugin/text_fusion.py`, `H3PeerAddBF16` | 同波次纯文本因果批处理（右补齐后裁剪）+ Fused QKV/SwiGLU + 复用 `PeerHBMContext` SIO 缓冲区与硬件 Notify 替代 100 次微型 HCCL AllReduce（零额外 HBM） | BF16 线性投影、**FP32 累加**、**FP32 跨卡求和**、BF16 输出 | 双卡 `max_ulp=0, cos=1.0` |
+| **4K VAE 并行解码与静态图 (`R37b`/`R40`)**<br>`plugin/vae_fusion.py`, `plugin/vae_split.py`, `plugin/image_wave.py` | 双 Die 图像级并行（`B=2` 零 Tile 通信、`B=3` 减 67% Tile 通信）+ 24 块 `npu_rms_norm`/`npu_swiglu` 融合 + 单一静态 `batch=32` `torch.npu.NPUGraph`（含 BF16 autocast 与流回退守卫） | 沿用官方 **BF16 AMP**、**FP32 RMSNorm**、**FP32 RoPE 频率** | 16/16 4K 图像 RGB 逐字节一致（`0-diff`） |
+| **并发合批与噪声并行 (`R37b`)**<br>`plugin/image_wave.py`, `plugin/direct_png.py` | TP2 同尺寸请求合批（最大 `H3_WAVE=3`，每请求独立注意力边界）+ Rank 0 后台线程生成 CPU 种子噪声并与 Qwen3-VL 重叠 | 每条请求独立 `torch.Generator(device='cpu').manual_seed(seed)`、FP32 噪声 | 双卡 `0-ULP` 一致 |
+| **启动期 NFS 预取与并行冷编译 (`R38`)**<br>`plugin/nfs_prefetch.py`, `launch.py` | 仅在 NFS/Lustre 且可用内存不足以整包缓存时启用双卡奇偶分片滑动窗口顺序预取（`POSIX_FADV_SEQUENTIAL` + 消费后 `DONTNEED` 控内存）；按 CPU 核数并发编译 4 个离线 C++/AscendC `.so` | 仅加速权重文件读取与内核编译，不改变任何权重数据或推理计算 | 151+ 单元与冷启动联测通过 |
+| **无损 PNG 编码与服务后处理 (`M28`/`R39b`)**<br>`plugin/pack_rgb.c`, `plugin/direct_png.py`, `plugin/fast_json.py`, `plugin/shm_ring.py` | 预缺页 `/dev/shm` 通信环 + L1 融合 NEON 无损 Stored PNG & Base64 直写预分配槽 + 零扫描 ASGI 响应 + 单/双核受限 Pod 异步后处理非阻塞错峰（多核自动关闭） | 严格无损 PNG（Filter 0 + zlib stored + `libdeflate` Adler32/CRC32，固定 `50,339,652 B`） | 与标准无损 PNG + Base64 逐字节完全一致 |
+
+### 3. 环境变量配置说明（默认通过 `start.sh` / `launch.py` 生效）
+
+| 环境变量 | 默认值 | 允许取值 | 用途与生效范围 |
+| :--- | :---: | :---: | :--- |
+| `H3_WAVE` | TP2=`3`（单卡=`1`） | `1..5` | TP2 同尺寸文生图最大合批数；单请求/编辑任务自动走原生单图路径 |
+| `H3_WAVE_WAIT_MS` | `250` | `0..500` | 合批等待上限（ms）；仅 `H3_WAVE>=2` 生效 |
+| `H3_SMART_WAIT` / `H3_FULL_WAIT` | `1` / `1` | `0, 1` | 满批 3 请求立即放行，满批后紧随 2 请求免等待立即入队 |
+| `H3_M12_FA` / `H3_M12_MODE` | `1` / `35124` | `0, 1` / `35124` | 启用纯 AscendC 稠密 3-Q FlashAttention；设 `0` 回退镜像 LaserAttention |
+| `H3_CATLASS_QKV_PACK` / `H3_CATLASS_FC1_SWIGLU` / `H3_CATLASS_OUT_FC2` | `1` / `1` / `1` | `0, 1` | 启用 DiT 全部 200 层 CATLASS BF16/FP32-accum 融合算子（TP2 生效） |
+| `H3_PEER_HBM` / `H3_PEER_HBM_SIO` / `H3_ASCENDC_GATE_P2P` | `1` / `1` / `1` | `0, 1` | 启用 DiT 零拷贝 Direct Peer-HBM（SIO）+ 硬件跨 Die Notify + 融合门控 |
+| `H3_PAIR_TEXT` / `H3_TEXT_FUSION` / `H3_TEXT_PEER_HBM` / `H3_TEXT_ATTN_NZ` | `1` / `1` / `1` / `1` | `0, 1` | 启用 Qwen3-VL 因果批处理、算子融合、直连 Peer-HBM AllReduce 与 Attention NZ |
+| `H3_ASYNC_RANDN` / `H3_WAVE_NOISE` | `1` / `1` | `0, 1` | 启用 Rank 0 后台线程 CPU 种子噪声生成与文本编码重叠 |
+| `H3_VAE_IMG_PAR` / `H3_VAE_FUSION` / `H3_VAE_FULL_BATCH` / `H3_VAE_GRAPH` | `1` / `1` / `1` / `1` | `0, 1` | 启用 4K VAE 图像级双卡并行、算子融合与静态 `batch=32` `NPUGraph` |
+| `H3_DIRECT_PNG` / `H3_STORED_PNG` / `H3_FAST_JSON` / `H3_ASYNC_POSTPROC` / `H3_SHM_RING` | 全 `1` | `0, 1` | 启用 L1 融合 NEON 无损 PNG+Base64、零扫描 ASGI 响应与 `/dev/shm` 预缺页环 |
+| `H3_POSTPROC_PACE_MS` | `1200` | `>= 0` | 仅在 `<=2` CPU 核受限 Pod 上启用，非阻塞错峰避免波次交界 CPU 抢占；多核 Pod 及末波自动为 `0` |
+| `H3_NFS_PREFETCH` | `auto` | `auto, force, 0` | 仅在 NFS/Lustre 且可用内存不足整包缓存时启用双卡滑动窗口顺序预取；本地盘自动零开销旁路 |
+
+### 4. 最新主线验证记录（开发机 `Ascend910_9382`，单核 `taskset -c 0`，纯 `bash start.sh`）
+
+- **标准 1+15 并发 5 硬门控（`fdceb8`）**：**`11.537 s/img`**（正式 15 图 `173.054 s`），`SOLO=21.275 dB (cos=0.98124)`，`Wave_002=25.149 dB (cos=0.98789)`，HBM 峰值 `61.15 / 60.86 GiB`，RSS `52.01 GiB`，`LEFTOVER=[]`。
+- **15 题全异提示词仿官方 1+15（`0412fc`）**：**`11.523 s/img`**（正式 15 图 `172.851 s`），`16/16` 张精确 `50,339,652 B` 无损 4K PNG（RGB 逐字节一致），HBM 峰值 `61.15 / 60.86 GiB`，RSS `51.79 GiB`。
+- **回归单测与合规检查**：`H3_TEST_4K=1 pytest -q tests/` **163 passed, 0 failed**；零外部路径引用，零预编译二进制。
+
+---
+
+## 历史演进记录（v0.2 – v0.8）
+
+以下保留早期 `v0.2` 至 `v0.8` 的详细实验脉络以供溯源。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
+
+本方案早期阶段参考了 Ascend/model-agent 公开竞赛 PR 的调度思路（BSD-3-Clause，独立实现，未复制源码或使用其成绩）：
 
 | 参考 | 快照提交 | 在本项目中的应用 |
 | --- | --- | --- |

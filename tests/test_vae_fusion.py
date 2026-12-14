@@ -21,6 +21,51 @@ class _ViT2dDecoder(torch.nn.Module):
 
 
 class Guards(unittest.TestCase):
+    def test_graph_reuses_only_static_32_and_preserves_outputs(self):
+        from contextlib import nullcontext
+
+        npu = Mock()
+        npu.current_stream.return_value.npu_stream = 11
+        npu.graph.return_value = nullcontext()
+        graph = npu.NPUGraph.return_value
+        calls = []
+
+        def native(x):
+            calls.append(x.size(0))
+            y = x + 1
+            if len(calls) == 2:
+                graph.replay.side_effect = lambda: y.copy_(x + 1)
+            return y
+
+        decode = fusion._graph_decode(native)
+        x = torch.arange(32).view(32, 1)
+        with patch.object(torch, "npu", npu, create=True):
+            self.assertTrue(torch.equal(decode(x), x + 1))
+            captured = decode(x + 10)
+            replayed = decode(x + 20)
+            self.assertTrue(torch.equal(captured, x + 11))
+            self.assertTrue(torch.equal(replayed, x + 21))
+            self.assertTrue(torch.equal(decode(x[:28]), x[:28] + 1))
+            npu.current_stream.return_value.npu_stream = 12
+            self.assertTrue(torch.equal(decode(x + 30), x + 31))
+            self.assertEqual(calls, [32, 32, 28, 32])
+            npu.NPUGraph.assert_called_once_with()
+            self.assertEqual(graph.replay.call_count, 2)
+
+    def test_graph_keeps_fusion_identity_and_native_fallback(self):
+        for flag in ("0", "1"):
+            native = Mock(return_value=object())
+            decoder = SimpleNamespace(forward=native, _h3_fusion_ready=True)
+            with patch.dict(os.environ, H3_VAE_GRAPH=flag, H3_VAE_FUSION="1",
+                            H3_VAE_FULL_BATCH="1"), torch.inference_mode(), (
+                    patch.object(fusion, "_graph_decode")) as make:
+                fusion._install_tail_padding(decoder)
+                self.assertIs(decoder.forward, decoder._h3_fused_forward)
+                x = torch.empty(32, 24, 16, 16, dtype=torch.bfloat16)
+                self.assertIs(decoder.forward(x), native.return_value)
+                make.return_value.assert_not_called()
+                self.assertEqual(make.call_count, int(flag))
+
     def test_disabled(self):
         with patch.dict(os.environ, H3_VAE_FUSION="0"), torch.no_grad():
             vae = Mock()

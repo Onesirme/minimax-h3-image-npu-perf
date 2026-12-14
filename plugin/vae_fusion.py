@@ -170,8 +170,44 @@ def _aligned_decode(owner, fn, z):
     return fn(buf)[:n]
 
 
+def _graph_decode(native):
+    """One decoder, one submission stream and one fixed batch of 32 tiles."""
+    state = None
+    warmed = False
+
+    def decode(x):
+        nonlocal state, warmed
+        if x.size(0) != 32:
+            return native(x)
+        if not warmed:
+            result = native(x)
+            warmed = True
+            return result
+
+        stream = torch.npu.current_stream().npu_stream
+        if state is None:
+            static_in = x.clone(memory_format=torch.contiguous_format)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                static_out = native(static_in)
+            state = (stream, graph, static_in, static_out)
+            print("[H3] VAE NPUGraph captured batch=32", flush=True)
+        else:
+            owner, graph, static_in, static_out = state
+            if owner != stream or x.device != static_in.device:
+                return native(x)
+            static_in.copy_(x)
+        # Capture only records the work. Replay also on the capture call.
+        graph.replay()
+        # Tile views survive subsequent launches of this same graph.
+        return static_out.clone()
+
+    return decode
+
+
 def _install_tail_padding(decoder):
     native = decoder.forward
+    decode = _graph_decode(native) if os.getenv("H3_VAE_GRAPH", "1") == "1" else native
 
     @wraps(native)
     def forward(x):
@@ -179,7 +215,9 @@ def _install_tail_padding(decoder):
                 or x.ndim != 4 or x.shape[1:] != (24, 16, 16) or x.device.type != "npu"
                 or x.dtype != torch.bfloat16 or _batches() != _FULL_BATCHES):
             return native(x)
-        return _aligned_decode(decoder, native, x)
+        if not torch.is_autocast_enabled("npu") or torch.get_autocast_dtype("npu") != torch.bfloat16:
+            return _aligned_decode(decoder, native, x)
+        return _aligned_decode(decoder, decode, x)
 
     decoder._h3_fused_forward = forward
     decoder.forward = forward
