@@ -29,7 +29,7 @@ def p2p_chunks(rows, is_fc2=False):
     return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
 
 
-def project_chunks(x, weight, reduce_async, chunks):
+def project_chunks(x, weight, reduce_async, chunks, mm_fn=None):
     # Keep the output alive until HCCL finishes all disjoint row ranges.
     size = (len(x) + chunks * 256 - 1) // (chunks * 256) * 256
     out = x.new_empty((len(x), weight.shape[0]))
@@ -112,7 +112,7 @@ def warm_wave3_gate(args, chunks):
     return True
 
 
-def project_gated(x, weight, reduce_async, chunks, args, side):
+def project_gated(x, weight, reduce_async, chunks, args, side, mm_fn=None):
     from gate_pad import padded_norm_into
 
     r, g, w, shift, scale, idx, eps = args
@@ -126,7 +126,10 @@ def project_gated(x, weight, reduce_async, chunks, args, side):
     try:
         for start in range(0, len(x), size):
             sl = slice(start, start + size)
-            torch.mm(x[sl], weight.t(), out=buf[sl])
+            if mm_fn is not None and (sl.stop - sl.start) % 16 == 0:
+                mm_fn(x[sl], buf[sl])
+            else:
+                torch.mm(x[sl], weight.t(), out=buf[sl])
             pending.append(reduce_async(buf[sl]))
             with torch.npu.stream(side):
                 pending[-1].wait()
@@ -194,7 +197,7 @@ def p2p_overlap_cores(is_fc2=False, n=0):
     return max(1, min(full, target))
 
 
-def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None):
+def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None, mm_fn=None):
     from gate_pad import p2p_gate_into
 
     r, g, w, shift, scale, idx, eps = args
@@ -218,7 +221,10 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
     last = len(slices) - 1
     try:
         for ci, sl in enumerate(slices):
-            torch.mm(x[sl], weight.t(), out=loc[sl])
+            if mm_fn is not None and (sl.stop - sl.start) % 16 == 0:
+                mm_fn(x[sl], loc[sl])
+            else:
+                torch.mm(x[sl], weight.t(), out=loc[sl])
             if comm is not None:
                 ev = evs[ci]
                 ev.record(main)
@@ -277,19 +283,34 @@ def enable_overlap(pipeline, chunks):
         @wraps(native)
         def run(x):
             nonlocal warm_gate
+            mm_fn = getattr(layer, "_h3_m25_mm", None)
+            w_shape = getattr(layer, "_h3_m25_shape", layer.weight.shape)
             if (torch.is_grad_enabled() or x.device.type != "npu"
                     or x.ndim != 2 or x.shape[0] < 16384 or x.dtype != torch.bfloat16
                     or layer.weight.dtype != x.dtype or not x.is_contiguous()
                     or layer.bias is not None or not layer.input_is_parallel
                     or not layer.reduce_results or layer.tp_size != 2
                     or not isinstance(layer.quant_method, UnquantizedLinearMethod)):
+                if mm_fn is not None:
+                    # Safe fallback for small-M (e.g. warmup S=600) or non-standard shapes with M25 packed weights
+                    if (not torch.is_grad_enabled() and x.device.type == "npu" and x.ndim == 2
+                            and x.dtype == torch.bfloat16 and x.is_contiguous()
+                            and x.shape[1] == w_shape[1] and len(x) > 0 and len(x) % 16 == 0):
+                        y = x.new_empty((len(x), w_shape[0]))
+                        mm_fn(x, y)
+                    else:
+                        w2d = layer._h3_m25_unpack()
+                        y = torch.matmul(x, w2d.t())
+                    if layer.reduce_results:
+                        dist.all_reduce(y, group=group)
+                    return (y, None) if layer.return_bias else y
                 return native(x)
             actual = adaptive_chunks(len(x), chunks)
             if actual not in logged_chunks:
                 print(f"[H3] async TP2 all_reduce chunks={actual} rows={x.shape[0]}", flush=True)
                 logged_chunks.add(actual)
             ctx = consumer.get() if gated else None
-            if ctx is not None and ctx[0] is layer and layer.weight.shape == (5376, x.shape[1]):
+            if ctx is not None and ctx[0] is layer and w_shape == (5376, x.shape[1]):
                 args = ctx[1]()
                 if args is not None and len(args[0]) == len(x):
                     if warm_gate and len(x) < 32768:
@@ -300,20 +321,21 @@ def enable_overlap(pipeline, chunks):
                             mem_probe(pipeline._dit_rank, "after_empty_cache")
                     if use_p2p:
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
-                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch, comm=comm_stream)
+                        pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch,
+                                                 comm=comm_stream, mm_fn=mm_fn)
                         if (name, p_ch, "p2p") not in seen:
                             print(f"[H3] p2p_gate_overlap {name} chunks={p_ch} rows={len(x)}", flush=True)
                             seen.add((name, p_ch, "p2p"))
                         return (pair, None) if layer.return_bias else pair
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
-                                         actual, args, ctx[2])
+                                         actual, args, ctx[2], mm_fn=mm_fn)
                     if (name, actual) not in seen:
                         print(f"[H3] gate_overlap {name} chunks={actual} rows={len(x)}", flush=True)
                         seen.add((name, actual))
                     return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
-                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual)
+                               lambda z: dist.all_reduce(z, group=group, async_op=True), actual, mm_fn=mm_fn)
             return (y, None) if layer.return_bias else y
 
         layer.forward = run

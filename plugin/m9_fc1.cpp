@@ -84,6 +84,38 @@ __global__ __aicore__ void fc1(GM_ADDR x, GM_ADDR w, GM_ADDR out, GM_ADDR ws, ui
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
+
+template<uint32_t K, uint32_t N = 5376, uint32_t SW = 3>
+__global__ __aicore__ void gemm_aic_nz(GM_ADDR x, GM_ADDR w, GM_ADDR out, uint32_t m) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    using namespace AscendC;
+    using Row = layout::RowMajor;
+    using AType = Gemm::GemmType<B, Row>;
+    using BType = Gemm::GemmType<B, layout::nZ>;
+    using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
+        GemmShape<M0, N0, 256>, GemmShape<M0, N0, 64>, AType, BType, AType>;
+    using Sched = Gemm::Block::GemmIdentityBlockSwizzle<SW, 0>;
+    Resource res;
+    Sched sched(GemmCoord{m, N, K}, MakeCoord(M0, N0));
+    uint32_t count = sched.GetCoreLoops(), stride = GetBlockNum();
+    Mmad mm(res);
+    GlobalTensor<B> a, b, c;
+    a.SetGlobalBuffer((__gm__ B*)x);
+    b.SetGlobalBuffer((__gm__ B*)w);
+    c.SetGlobalBuffer((__gm__ B*)out);
+    Row la(m, K), lc(m, N);
+    auto lb = layout::nZ::MakeLayout<B>(K, N);
+    uint32_t core = GetBlockIdx();
+    for (uint32_t i = core; i < count; i += stride) {
+        auto coord = sched.GetBlockCoord(i);
+        auto shape = sched.GetActualBlockShape(coord);
+        auto off_b = lb.GetOffset(MatrixCoord{0, coord.n() * N0});
+        mm(a[(int64_t)coord.m() * M0 * K], la, b[off_b], lb,
+           c[(int64_t)coord.m() * M0 * N + coord.n() * N0], lc, shape);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
 extern "C" int m9cores() {
     return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 }
@@ -92,5 +124,12 @@ extern "C" int m9(void* stream,uint8_t* x,uint8_t* w,uint8_t* y,uint8_t* ws,uint
     if(nz==2) fc1<layout::nZ,512,512><<<cores,0,stream>>>(x,w,y,ws,m);
     else if(nz) fc1<layout::nZ><<<cores,0,stream>>>(x,w,y,ws,m);
     else fc1<layout::ColumnMajor><<<cores,0,stream>>>(x,w,y,ws,m);
+    return 0;
+}
+
+extern "C" int m9mm(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k) {
+    int cores = m9cores();
+    if (k == 3584) gemm_aic_nz<3584, 5376, 3><<<cores, 0, stream>>>(x, w, y, m);
+    else if (k == 7168) gemm_aic_nz<7168, 5376, 3><<<cores, 0, stream>>>(x, w, y, m);
     return 0;
 }

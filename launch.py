@@ -74,7 +74,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_M12_FA", "H3_P2P_GATE", "H3_TEXT_FUSION", "H3_VAE_GRAPH", "H3_STAGE_TIME", "H3_SHM_RING", "H3_SMART_WAIT", "H3_CATLASS_QKV_PACK", "H3_CATLASS_FC1_SWIGLU", "H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
+        for key in ("H3_M12_FA", "H3_P2P_GATE", "H3_TEXT_FUSION", "H3_VAE_GRAPH", "H3_STAGE_TIME", "H3_SHM_RING", "H3_SMART_WAIT", "H3_CATLASS_QKV_PACK", "H3_CATLASS_FC1_SWIGLU", "H3_CATLASS_OUT_FC2", "H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
                     "H3_ASCENDC_GATE", "H3_ASCENDC_GATE_P2P", "H3_ASCENDC_PACK", "H3_ASCENDC_UNPACK", "H3_PAD_256",
                     "H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
@@ -129,6 +129,7 @@ def main():
           and os.environ["H3_ASCENDC_PACK"] == "1")
     os.environ["H3_SP_HALF"] = os.getenv("H3_SP_HALF", "0") if sp else "0"
     os.environ["H3_CATLASS_FC1_SWIGLU"] = os.getenv("H3_CATLASS_FC1_SWIGLU", "1") if n == 2 else "0"
+    os.environ["H3_CATLASS_OUT_FC2"] = os.getenv("H3_CATLASS_OUT_FC2", "1") if n == 2 else "0"
     qkv = n == 2 and os.environ["H3_ASCENDC_PACK"] == os.environ["H3_LASER"] == "1"
     os.environ["H3_CATLASS_QKV_PACK"] = os.getenv("H3_CATLASS_QKV_PACK", "1") if qkv else "0"
     os.environ.setdefault("H3_LASER_HP", "0")
@@ -182,7 +183,7 @@ def main():
         if os.environ["H3_ASCENDC"] == "1":
             from plugin.ascendc_runtime import load
             load(build=True)
-        if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
+        if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1" or os.getenv("H3_CATLASS_OUT_FC2", "0") == "1":
             from plugin.catlass_fc1 import load as load_fc1
             load_fc1(build=True)
         if os.environ["H3_CATLASS_QKV_PACK"] == "1":
