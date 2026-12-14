@@ -179,5 +179,41 @@ if os.getenv("R3_VAE_NPU_PARITY") == "1":
                       f"speedup_ms_per_image={native_ms - fused_ms:.6f}", flush=True)
 
 
+class TestVaeRmsNorm(unittest.TestCase):
+    def test_default_uses_original_bf16_weights(self):
+        with patch.dict(os.environ):
+            os.environ.pop("H3_VAE_RMS_NORM", None)
+            block = self.make_block()
+            op = Mock(side_effect=lambda x, w, epsilon: (x, None))
+            with patch.dict(sys.modules, torch_npu=SimpleNamespace(npu_rms_norm=op)):
+                self.run_block(block)
+            self.assertEqual(op.call_count, 2)
+            for call, norm in zip(op.call_args_list, (block.norm1, block.norm2)):
+                self.assertIs(call.args[1], norm.weight)
+                self.assertEqual(call.kwargs["epsilon"], fusion._EPS)
+
+    @patch.dict(os.environ, H3_VAE_RMS_NORM="0")
+    def test_opt_out_keeps_fp32_triton_weights(self):
+        block = self.make_block()
+        with patch.object(fusion, "_rms", side_effect=lambda x, w: x) as op:
+            self.run_block(block)
+        self.assertEqual(op.call_count, 2)
+        for call in op.call_args_list:
+            self.assertEqual(call.args[1].dtype, torch.float32)
+
+    def make_block(self):
+        norm = lambda: torch.nn.RMSNorm(2, dtype=torch.bfloat16)
+        ff = SimpleNamespace(w1=lambda x: torch.cat((x, x), -1), w2=lambda x: x)
+        return SimpleNamespace(norm1=norm(), norm2=norm(), forward=Mock(),
+                               attn=None, scale1=1, scale2=1, ff=ff)
+
+    @torch.no_grad()
+    def run_block(self, block):
+        fusion._install_block(block)
+        with patch.object(fusion, "_supported", return_value=True), patch.object(
+                fusion, "_attention", return_value=0):
+            block.forward(torch.ones(1, 1, 2, dtype=torch.bfloat16), None)
+
+
 if __name__ == "__main__":
     unittest.main()

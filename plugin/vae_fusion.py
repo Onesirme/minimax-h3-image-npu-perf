@@ -72,6 +72,9 @@ if triton is not None:
 
 
 def _rms(x, weight):
+    if weight.dtype == torch.bfloat16:
+        import torch_npu
+        return torch_npu.npu_rms_norm(x, weight, epsilon=_EPS)[0]
     # The 29 x 261 tail has an odd number of rows. Never read past its end.
     tokens = x.shape[0] * x.shape[1]
     rows = 4 if tokens % 4 == 0 else 1
@@ -119,8 +122,11 @@ def _supported(x, rope):
 def _install_block(block):
     native = block.forward
     project = _whole if _batches() == _FULL_BATCHES else _split8
-    w1 = block.norm1.weight.detach().float().contiguous()
-    w2 = block.norm2.weight.detach().float().contiguous()
+    w1, w2 = block.norm1.weight, block.norm2.weight
+    if (os.getenv("H3_VAE_RMS_NORM", "1") != "1"
+            or any(w.dtype != torch.bfloat16 or not w.is_contiguous() for w in (w1, w2))):
+        w1 = w1.detach().float().contiguous()
+        w2 = w2.detach().float().contiguous()
 
     @wraps(native)
     def forward(x, rope):
