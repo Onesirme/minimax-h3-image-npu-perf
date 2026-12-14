@@ -6,6 +6,14 @@ import torch
 import torch.nn.functional as F
 
 
+def _install_mlp_nz(mlp, npu):
+    for proj, shape in ((mlp.gate_up_proj, (25600, 5120)), (mlp.down_proj, (5120, 12800))):
+        weight = getattr(proj, "weight", None)
+        if (weight is not None and weight.device.type == "npu" and weight.dtype == torch.bfloat16
+                and tuple(weight.shape) == shape and npu.get_npu_format(weight) != 29):
+            weight.data = npu.npu_format_cast(weight.data, 29)
+
+
 def install_text_fusion(pipeline):
     if os.getenv("H3_TEXT_FUSION", "0") != "1":
         return False
@@ -23,6 +31,7 @@ def install_text_fusion(pipeline):
     sdpa = enc_mod._scaled_dot_product_attention
     import torch_npu
 
+    npu_rope = os.getenv("H3_TEXT_ROPE_NPU", "0") == "1"
     fused_attn = 0
     fused_mlp = 0
     for layer in layers:
@@ -44,7 +53,12 @@ def install_text_fusion(pipeline):
                 key_states = _self.k_norm(key.view(hidden_shape)).transpose(1, 2)
                 value_states = value.view(hidden_shape).transpose(1, 2)
                 cos, sin = position_embeddings
-                query_states, key_states = apply_rope(query_states, key_states, cos, sin)
+                if npu_rope:
+                    cos, sin = cos[:, None], sin[:, None]
+                    query_states = torch_npu.npu_rotary_mul(query_states, cos, sin)
+                    key_states = torch_npu.npu_rotary_mul(key_states, cos, sin)
+                else:
+                    query_states, key_states = apply_rope(query_states, key_states, cos, sin)
                 attn_output = sdpa(query_states, key_states, value_states)
                 attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
                 return _self.o_proj(attn_output)
@@ -54,6 +68,7 @@ def install_text_fusion(pipeline):
 
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and hasattr(mlp, "gate_up_proj") and not is_quant(mlp.gate_up_proj):
+            _install_mlp_nz(mlp, torch_npu)
             orig_mlp = mlp.forward
 
             @wraps(orig_mlp)

@@ -6,6 +6,7 @@ import time
 import weakref
 
 import torch
+import torch.distributed as dist
 
 from dual_die import TilesSent, ensure_layout, wave_p2p
 
@@ -140,6 +141,57 @@ def encode(pipeline, parsed, image, text, noise_npu=None):
     return branch, noise_npu
 
 
+def _cpu_noise(p, image, h, w):
+    rng = torch.Generator(device="cpu").manual_seed(p["seed"])
+    return torch.randn(1, image._LATENT_CHANNELS, 1, h, w, generator=rng,
+                       device="cpu", dtype=torch.float32)
+
+
+def _wave_noise(pipeline, parsed, image):
+    """Only the same-canvas, reference-free CPU RNG path can share this draw."""
+    group = pipeline._vae_group
+    if (len(parsed) < 2 or group is None or dist.get_world_size(group) != 2
+            or any(p["generator_device"] != "cpu" for p in parsed)):
+        return None
+    w, h = (d // 16 for d in parsed[0]["canvas"])
+    pt, ph, pw = image._PATCH
+    if pt != 1 or h % ph or w % pw:
+        return None
+    with torch.inference_mode(False):
+        if dist.get_rank(group) == 0:
+            raw = torch.cat([_cpu_noise(p, image, h, w).to(pipeline.device) for p in parsed])
+            noise = image.minimax_h3_patchify_video_latent(raw, patch_size=list(image._PATCH))
+        else:
+            noise = torch.empty((len(parsed) * (h // ph) * (w // pw),
+                                 image._LATENT_CHANNELS * pt * ph * pw),
+                                device=pipeline.device, dtype=torch.float32)
+        work = dist.broadcast(noise, src=dist.get_global_rank(group, 0), group=group, async_op=True)
+    return noise, work
+
+
+def _noise_parts(pending, batch):
+    if pending is None:
+        return [None] * batch
+    noise, work = pending
+    work.wait()
+    return noise.chunk(batch)
+
+
+def _wave_kwargs(build, branches, rows, audio, image, timestep):
+    batch = len(branches)
+    t = [timestep] * batch
+    args = build(branches=branches, video_rows=rows, audio_rows=[audio] * batch,
+                 t_video=t, t_audio=t, imgvid_cond_timesteps=[image.MINIMAX_H3_IMGVID_COND_TIMESTEP] * batch,
+                 audio_ref_cond_timesteps=[1.0] * batch)
+    args["skip_mask_out_condition"] = True
+    return args
+
+
+def _update_wave_kwargs(args, rows, timestep):
+    # Pure T2I waves have one shared timestep, including text and padding.
+    args["unique_timesteps"].fill_(timestep)
+    args["x"][0].index_copy_(0, args["img_pos_info"]["position_ids"], torch.cat(rows))
+
 
 def denoise_pair(pipeline, parsed, image):
     from vllm_omni.diffusion.models.minimax_h3.batched_packing import minimax_h3_batched_forward_kwargs
@@ -147,11 +199,14 @@ def denoise_pair(pipeline, parsed, image):
     from tp_overlap import mem_probe
     _st = os.getenv("H3_STAGE_TIME") == "1" and pipeline._dit_rank == 0
     _t0 = time.perf_counter() if _st else 0.0
+    pending = _wave_noise(pipeline, parsed, image)
     texts = text_pair(pipeline, parsed, image)
     if _st: torch.npu.synchronize()
     _t1 = time.perf_counter() if _st else 0.0
     mem_probe(pipeline._dit_rank, "text_encode_wave")
-    branches, rows = zip(*(encode(pipeline, p, image, text) for p, text in zip(parsed, texts)))
+    noise = _noise_parts(pending, len(parsed))
+    branches, rows = zip(*(encode(pipeline, p, image, text, r) for p, text, r in zip(parsed, texts, noise)))
+    del pending, noise
     if _st: torch.npu.synchronize()
     _t2 = time.perf_counter() if _st else 0.0
     sigmas = image.minimax_h3_image_run_sigmas(pipeline.pdd_sigmas)
@@ -165,14 +220,11 @@ def denoise_pair(pipeline, parsed, image):
         with pipeline._resident_dit_layers_on_device(), pipeline.progress_bar(total=steps) as bar:
             if os.environ.get("H3_NZ") == "1":
                 ensure_layout(pipeline)
+            args = _wave_kwargs(minimax_h3_batched_forward_kwargs, branches, rows, audio, image, 1.0 - sigmas[0])
             for step in range(steps):
                 image.check_request_cancellation()
-                t = [1.0 - sigmas[step]] * batch
-                args = minimax_h3_batched_forward_kwargs(
-                    branches=branches, video_rows=rows, audio_rows=[audio] * batch,
-                    t_video=t, t_audio=t, imgvid_cond_timesteps=[image.MINIMAX_H3_IMGVID_COND_TIMESTEP] * batch,
-                    audio_ref_cond_timesteps=[1.0] * batch)
-                args["skip_mask_out_condition"] = True
+                if step:
+                    _update_wave_kwargs(args, rows, 1.0 - sigmas[step])
                 velocity, _ = pipeline.transformer(pdd_step=step, **args)
                 for target, update in zip(rows, velocity.split([r.shape[0] for r in rows])):
                     image._euler_target_step(target, update, 0, delta[step])
@@ -210,7 +262,7 @@ def _pinned_rgb(shape, slot):
     return view
 
 
-def decode(pipeline, rows, p, image, slot=0):
+def decode(pipeline, rows, p, image, slot=0, side=None, held=None):
     image.check_request_cancellation()
     w, h = p["canvas"]
     latent = image.minimax_h3_unpatchify_video_tokens(
@@ -219,6 +271,16 @@ def decode(pipeline, rows, p, image, slot=0):
         x = pipeline.vae.decode_latent(latent, group=pipeline._vae_group, use_cuda_graph=pipeline._vae_cuda_graph)
     except TilesSent:
         return None
+    if side is None:
+        return _copy_rgb(x, p, image, slot)
+    held.append(x)
+    side.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(side):
+        return _copy_rgb(x, p, image, slot)
+
+
+def _copy_rgb(x, p, image, slot):
+    w, h = p["canvas"]
     x = image.minimax_h3_quantize_image(x)  # Original final RGB -> uint8 PNG conversion.
     if (w, h) != (p["width"], p["height"]):
         x = image.minimax_h3_resize_image_output(x, p["width"], p["height"])
@@ -226,6 +288,26 @@ def decode(pipeline, rows, p, image, slot=0):
     if wave_p2p.get():
         return _pinned_rgb(rgb.shape, slot).copy_(rgb, non_blocking=True)
     return rgb.cpu()
+
+
+def _decode_wave(pipeline, rows, parsed, image):
+    pinned = wave_p2p.get() and pipeline._dit_rank == 0
+    side = None
+    if pinned and len(parsed) == 3:
+        side = getattr(pipeline, "_h3_rgb_stream", None)
+        if side is None:
+            side = pipeline._h3_rgb_stream = torch.npu.Stream()
+    # Retain main-stream pixel storage until the last side-stream DMA completes.
+    held = []
+    try:
+        return [image.DiffusionOutput(output=decode(pipeline, r, p, image, i, side, held))
+                for i, (r, p) in enumerate(zip(rows, parsed))]
+    finally:
+        if pinned:
+            main = torch.npu.current_stream()
+            if side is not None:
+                main.wait_stream(side)
+            main.synchronize()
 
 
 def maybe_trim_reserved():
@@ -276,10 +358,7 @@ def register_pair():
         _tv0 = time.perf_counter() if _stv else 0.0
         token = wave_p2p.set(os.getenv('H3_VAE_P2P','1') == '1')
         try:
-            outputs = [image.DiffusionOutput(output=decode(self, r, p, image, i))
-                       for i, (r, p) in enumerate(zip(rows, parsed))]
-            if wave_p2p.get() and self._dit_rank == 0:
-                torch.npu.current_stream().synchronize()
+            outputs = _decode_wave(self, rows, parsed, image)
         finally:
             wave_p2p.reset(token)
         if _stv:

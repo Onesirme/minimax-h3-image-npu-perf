@@ -37,7 +37,7 @@ def _native_linears(source, owner, device):
         return None
     decoder = owner.decoder
     if (type(decoder) is not getattr(source, "_ViT2dDecoder", None)
-            or "forward" in decoder.__dict__ or decoder.patch_size != 16
+            or decoder.patch_size != 16
             or tuple(decoder.register_tokens.shape) != (1, 4, 1024)
             or len(decoder.transformer_blocks) != 24
             or type(owner.post_quant_conv) is not nn.Conv2d
@@ -48,6 +48,11 @@ def _native_linears(source, owner, device):
             or conv.padding != (0, 0) or conv.dilation != (1, 1) or conv.groups != 1):
         return None
     fused = os.getenv("H3_VAE_FUSION") == "1" and getattr(decoder, "_h3_vae_fusion", False)
+    # Only the full-batch fusion wrapper may replace decoder.forward.
+    if "forward" in decoder.__dict__ and not (
+            fused and os.getenv("H3_VAE_FULL_BATCH") == "1"
+            and decoder.forward is getattr(decoder, "_h3_fused_forward", None)):
+        return None
     for root in (conv, decoder):
         for module in root.modules():
             if module.training or module._forward_hooks:

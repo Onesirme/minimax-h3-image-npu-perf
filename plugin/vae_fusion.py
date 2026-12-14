@@ -148,6 +148,37 @@ def _matches(block):
             and all(n.weight.shape == (1024,) for n in (block.norm1, block.norm2)))
 
 
+def _aligned_decode(owner, fn, z):
+    n = z.shape[0]
+    if not 17 <= n < 32:
+        return fn(z)
+    # Each stream reuses its own scratch, in decoder submission order.
+    stream = torch.npu.current_stream().npu_stream if z.device.type == "npu" else None
+    key = (z.device, stream, z.dtype, z.shape[1:])
+    pool = owner.__dict__.setdefault("_h3_tail_buffers", {})
+    buf = pool.get(key)
+    if buf is None:
+        buf = pool[key] = z.new_empty((32, *z.shape[1:]))
+    buf[:n].copy_(z)
+    buf[n:].zero_()
+    return fn(buf)[:n]
+
+
+def _install_tail_padding(decoder):
+    native = decoder.forward
+
+    @wraps(native)
+    def forward(x):
+        if (not torch.is_inference_mode_enabled() or not getattr(decoder, "_h3_fusion_ready", False)
+                or x.ndim != 4 or x.shape[1:] != (24, 16, 16) or x.device.type != "npu"
+                or x.dtype != torch.bfloat16 or _batches() != _FULL_BATCHES):
+            return native(x)
+        return _aligned_decode(decoder, native, x)
+
+    decoder._h3_fused_forward = forward
+    decoder.forward = forward
+
+
 def install_vae_fusion(vae):
     """Prepare only this decoder, after upstream has cast its weights on first decode."""
     if os.getenv("H3_VAE_FUSION", "1") != "1" or torch.is_grad_enabled():
@@ -166,7 +197,8 @@ def install_vae_fusion(vae):
         if not args:
             return
         x = args[0]
-        if (torch.is_grad_enabled() or x.ndim != 4 or x.shape[0] not in _batches()
+        tail = _batches() == _FULL_BATCHES and x.ndim == 4 and 17 <= x.shape[0] < 32
+        if (torch.is_grad_enabled() or x.ndim != 4 or (x.shape[0] not in _batches() and not tail)
                 or x.shape[1:] != (24, 16, 16) or x.device.type != "npu" or x.dtype != torch.bfloat16):
             return
         weights = [m.weight for m in module.modules() if isinstance(m, torch.nn.Linear)]
@@ -183,6 +215,8 @@ def install_vae_fusion(vae):
         mode = "full batch" if _batches() == _FULL_BATCHES else "split8 QKV/attn out/FF w2"
         print(f"[H3] VAE fusion installed: {len(blocks)} blocks, {len(weights)} NZ linears, {mode}", flush=True)
 
+    if _batches() == _FULL_BATCHES and "forward" not in decoder.__dict__:
+        _install_tail_padding(decoder)
     handle = decoder.register_forward_pre_hook(prepare)
     decoder._h3_fusion_prepare = prepare
     decoder._h3_vae_fusion = True
