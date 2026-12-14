@@ -78,7 +78,7 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
     cores = lib.cores()
     dev = q.device
     ws = _ws.get(dev)
-    mode = int(os.getenv("H3_M12_MODE", "35128"))
+    mode = int(os.getenv("H3_M12_MODE", "35124"))
     # Reserve the larger 512-wide fallback workspace also for in-place mode.
     q_blocks, slots = (3, 4) if mode in (35123, 35124, 35128) else (2, 3)
     need = cores * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
