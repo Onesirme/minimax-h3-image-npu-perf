@@ -178,8 +178,8 @@ def p2p_slices(n, chunks, is_fc2=False):
     return slices
 
 
-def p2p_overlap_cores(is_fc2=False):
-    """Dynamic AIV core budget for overlapped chunks (leaves HBM BW for mm+SDMA; tail uses full AIV)."""
+def p2p_overlap_cores(is_fc2=False, n=0):
+    """Absolute HBM-BW AIV budget for overlapped chunks (safe & optimal on both 48-AIV 9382 and 40-AIV 9362)."""
     if os.getenv("H3_P2P_AIV_THROTTLE", "1") != "1":
         return None
     try:
@@ -189,8 +189,9 @@ def p2p_overlap_cores(is_fc2=False):
         return None
     if full <= 0:
         return None
-    # 48 AIV (9382): fc2 -> 12, out_proj -> 16; 40 AIV (9362): fc2 -> 10, out_proj -> 14
-    return max(1, (full + 2) // 4) if is_fc2 else max(1, (full + 2) // 3)
+    # Verified on 40-AIV & 48-AIV TP2 audit (f9b757.log): avoids the 10-core fc2 & 14-core out_proj cliffs on 9362.
+    target = (12 if n > 35000 else 14) if is_fc2 else (20 if n > 35000 else 16)
+    return max(1, min(full, target))
 
 
 def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None):
@@ -200,7 +201,7 @@ def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, com
     n = len(x)
     is_fc2 = x.shape[1] != 3584
     slices = p2p_slices(n, chunks, is_fc2=is_fc2)
-    ov_cores = p2p_overlap_cores(is_fc2=is_fc2) if len(slices) > 1 and n > 20000 else None
+    ov_cores = p2p_overlap_cores(is_fc2=is_fc2, n=n) if len(slices) > 1 and n > 20000 else None
     loc, peer_buf = _get_p2p_scratch(scratch, r)
     o = torch.empty_like(r)
     # Only the output of the attention projection feeds FC1.
