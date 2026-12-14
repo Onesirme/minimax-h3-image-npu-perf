@@ -74,7 +74,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        for key in ("H3_M12_FA", "H3_P2P_GATE", "H3_TEXT_FUSION", "H3_VAE_GRAPH", "H3_STAGE_TIME", "H3_SHM_RING", "H3_SMART_WAIT", "H3_CATLASS_QKV_PACK", "H3_CATLASS_FC1_SWIGLU", "H3_CATLASS_OUT_FC2", "H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
+        for key in ("H3_M12_FA", "H3_P2P_GATE", "H3_PEER_HBM", "H3_PEER_HBM_SIO", "H3_TEXT_FUSION", "H3_VAE_GRAPH", "H3_STAGE_TIME", "H3_SHM_RING", "H3_SMART_WAIT", "H3_CATLASS_QKV_PACK", "H3_CATLASS_FC1_SWIGLU", "H3_CATLASS_OUT_FC2", "H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
                     "H3_ASCENDC_GATE", "H3_ASCENDC_GATE_P2P", "H3_ASCENDC_PACK", "H3_ASCENDC_UNPACK", "H3_PAD_256",
                     "H3_PACK", "H3_PIN", "H3_NZ", "H3_LASER", "H3_PAIR_TEXT", "H3_ASCENDC",
                     "H3_PREFETCH", "H3_CHAIN", "H3_LASER_IO", "H3_DIT_ROPE", "H3_VISION_HOST",
@@ -141,6 +141,10 @@ def main():
     os.environ["H3_P2P_GATE"] = (
         os.getenv("H3_P2P_GATE", "1")
         if os.environ["H3_GATE_OVERLAP"] == "1" else "0"
+    )
+    os.environ["H3_PEER_HBM"] = (
+        os.getenv("H3_PEER_HBM", "1")
+        if os.environ["H3_P2P_GATE"] == "1" and os.environ["H3_ASCENDC_GATE_P2P"] == "1" else "0"
     )
     os.environ["H3_TILE_CHUNK"] = str(chunk if n == 2 else 0)
     os.environ["H3_ADALN_HOST"] = os.getenv("H3_ADALN_HOST", "1") if can_chunk else "0"

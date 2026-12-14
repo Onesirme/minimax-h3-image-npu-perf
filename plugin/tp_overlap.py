@@ -9,6 +9,9 @@ import torch.distributed as dist
 
 import pad256
 
+_PEER_MAX_CHUNKS = 16
+_PEER_COLS = 5376
+
 
 def adaptive_chunks(rows, configured):
     # Keep solo 4K tails away from small-M split-K kernels.
@@ -19,6 +22,10 @@ def p2p_enabled():
     return os.getenv("H3_P2P_GATE", "0") == "1"
 
 
+def peer_hbm_enabled():
+    return os.getenv("H3_PEER_HBM", "1") == "1"
+
+
 def p2p_chunks(rows, is_fc2=False):
     if rows <= 20000:
         return int(os.getenv("H3_P2P_CHUNKS_B1", "2"))
@@ -27,6 +34,264 @@ def p2p_chunks(rows, is_fc2=False):
         return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "3")))
     key = "H3_P2P_CHUNKS_B3_FC2" if is_fc2 else "H3_P2P_CHUNKS_B3_OUT"
     return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
+
+
+def peer_hbm_slices(n, chunks, taper=False):
+    """256-aligned row slices for Direct Peer-HBM overlap (uniform or diamond-tapered)."""
+    chunks = max(1, min(_PEER_MAX_CHUNKS, int(chunks)))
+    if not taper or chunks <= 1:
+        size = (n + chunks * 256 - 1) // (chunks * 256) * 256
+        return [slice(j, min(j + size, n)) for j in range(0, n, size)]
+    weights = (10, 18, 24, 22, 16, 10)
+
+    def integral(p):
+        i = int(p)
+        return sum(weights[:i]) + (weights[i] * (p - i) if i < 6 else 0)
+
+    ends = [0] + [round(n * integral(j * 6 / chunks) / 25600) * 256 for j in range(1, chunks)] + [n]
+    slices = []
+    prev = 0
+    for e in ends[1:]:
+        e = min(n, max(prev, e))
+        if e > prev:
+            slices.append(slice(prev, e))
+            prev = e
+    if prev < n:
+        if slices:
+            slices[-1] = slice(slices[-1].start, n)
+        else:
+            slices.append(slice(0, n))
+    return slices
+
+
+def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
+    """Return (slices, av_mid, av_tail) tuned across B=1/2/3 & safe on both 48-AIV 9382 and 40-AIV 9362."""
+    full_aiv = max(1, int(full_aiv))
+    if is_fc2:
+        if n > 35000:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B3_FC2", "16"))
+        elif n > 20000:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_FC2", "10"))
+        else:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B1_FC2", "6"))
+        av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_FC2_AIV", "8"))))
+        taper = os.getenv("H3_PEER_FC2_TAPER", "0") == "1"
+    else:
+        if n > 35000:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B3_OUT", "16"))
+        elif n > 20000:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_OUT", "10"))
+        else:
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B1_OUT", "8"))
+        av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_OUT_AIV", "16"))))
+        taper = os.getenv("H3_PEER_OUT_TAPER", "1") == "1"
+    return peer_hbm_slices(n, chunks, taper=taper), av_mid, full_aiv
+
+
+class PeerHBMContext:
+    """Zero-copy Direct Peer-HBM ping-pong buffers + CANN hardware cross-die notifies."""
+
+    def __init__(self, lib, loc_bufs, peer_ptrs, peer_keys, my_ready, peer_ready,
+                 my_done, peer_done, full_aiv, max_rows):
+        self.lib = lib
+        self.loc_bufs = loc_bufs
+        self.peer_ptrs = peer_ptrs
+        self.peer_keys = peer_keys
+        self.my_ready = my_ready
+        self.peer_ready = peer_ready
+        self.my_done = my_done
+        self.peer_done = peer_done
+        self.full_aiv = full_aiv
+        self.max_rows = max_rows
+        self.used = [False, False]
+        self.ping = 0
+        self.evs = [torch.npu.Event() for _ in range(_PEER_MAX_CHUNKS)]
+        self.ev_done = torch.npu.Event()
+
+    def close(self):
+        for h in self.my_done + self.peer_done:
+            if h:
+                try:
+                    self.lib.destroy_notify(h)
+                except Exception:
+                    pass
+        for row in self.my_ready + self.peer_ready:
+            for h in row:
+                if h:
+                    try:
+                        self.lib.destroy_notify(h)
+                    except Exception:
+                        pass
+        for k in self.peer_keys:
+            if k:
+                try:
+                    self.lib.close_ipc_mem(k)
+                except Exception:
+                    pass
+        self.my_done = []
+        self.peer_done = []
+        self.my_ready = []
+        self.peer_ready = []
+        self.peer_keys = []
+        self.loc_bufs = []
+
+    def can_run(self, r, g, w, shift, scale, idx):
+        if (r.ndim != 2 or len(r) <= 0 or len(r) > self.max_rows
+                or r.shape[1] != _PEER_COLS or r.dtype != torch.bfloat16
+                or not r.is_contiguous() or r.device.type != "npu"):
+            return False
+        if (w.shape != (_PEER_COLS,) or w.dtype != torch.bfloat16
+                or not w.is_contiguous() or w.device != r.device):
+            return False
+        if (idx.shape != (len(r),) or idx.dtype not in (torch.int32, torch.int64)
+                or not idx.is_contiguous() or idx.device != r.device):
+            return False
+        for t in (g, shift, scale):
+            if (t.ndim != 2 or t.shape[1] != _PEER_COLS or t.dtype != torch.bfloat16
+                    or t.device != r.device or t.stride(1) != 1 or t.stride(0) % 16 != 0):
+                return False
+        return True
+
+    @classmethod
+    def try_create(cls, group, obj_group=None, max_rows=None):
+        if (not peer_hbm_enabled() or os.getenv("H3_ASCENDC", "1") != "1"
+                or os.getenv("H3_ASCENDC_GATE_P2P", "1") != "1"):
+            return None
+        comm_group = obj_group if obj_group is not None else group
+        rank = dist.get_rank(group)
+        peer = 1 - rank
+
+        # Phase 1: check local library & device eligibility symmetrically across both ranks.
+        lib = None
+        my_dev = -1
+        full_aiv = 0
+        ok1 = False
+        try:
+            import ascendc_runtime
+            lib = ascendc_runtime.load()
+            req = ("can_access_peer", "enable_peer_access", "alloc_ipc_bf16", "import_ipc_mem",
+                   "create_export_notify", "import_notify", "queued_record_notify",
+                   "queued_wait_notify", "queued_gate_p2p_peer")
+            if lib is not None and all(hasattr(lib, fn) for fn in req):
+                my_dev = int(torch.npu.current_device())
+                full_aiv = int(lib.aiv())
+                ok1 = full_aiv > 0
+        except Exception:
+            ok1 = False
+        g1 = [None, None]
+        dist.all_gather_object(g1, {"ok": ok1, "dev": my_dev, "aiv": full_aiv}, group=comm_group)
+        if not all(x and x["ok"] for x in g1):
+            return None
+        peer_dev = int(g1[peer]["dev"])
+        if my_dev == peer_dev:
+            return None
+
+        # Phase 2: check peer access & export local IPC ping-pong buffers + hardware notifies.
+        rows_cap = int(max_rows if max_rows is not None else os.getenv("H3_PEER_HBM_MAX_ROWS", "49920"))
+        use_sio = 1 if os.getenv("H3_PEER_HBM_SIO", "1") == "1" else 0
+        loc_bufs = []
+        loc_keys = []
+        attr_rcs = []
+        my_ready = [[0] * _PEER_MAX_CHUNKS for _ in range(2)]
+        my_ready_keys = [[""] * _PEER_MAX_CHUNKS for _ in range(2)]
+        my_done = [0, 0]
+        my_done_keys = ["", ""]
+        ok2 = False
+        try:
+            if int(lib.can_access_peer(my_dev, peer_dev)) == 1:
+                for _ in range(2):
+                    buf, key, arc = lib.alloc_ipc_bf16(rows_cap, _PEER_COLS, my_dev, use_sio)
+                    loc_bufs.append(buf)
+                    loc_keys.append(key)
+                    attr_rcs.append(int(arc))
+                for b in range(2):
+                    dh, dk = lib.create_export_notify()
+                    my_done[b] = dh
+                    my_done_keys[b] = dk
+                    for c in range(_PEER_MAX_CHUNKS):
+                        rh, rk = lib.create_export_notify()
+                        my_ready[b][c] = rh
+                        my_ready_keys[b][c] = rk
+                ok2 = True
+        except Exception as exc:
+            print(f"[H3] peer_hbm_gate export fallback rank={rank}: {exc}", flush=True)
+            ok2 = False
+
+        def cleanup_local():
+            for h in my_done:
+                if h and lib is not None and hasattr(lib, "destroy_notify"):
+                    try:
+                        lib.destroy_notify(h)
+                    except Exception:
+                        pass
+            for row in my_ready:
+                for h in row:
+                    if h and lib is not None and hasattr(lib, "destroy_notify"):
+                        try:
+                            lib.destroy_notify(h)
+                        except Exception:
+                            pass
+            loc_bufs.clear()
+
+        g2 = [None, None]
+        payload2 = {"ok": ok2, "bufs": loc_keys, "ready": my_ready_keys, "done": my_done_keys} if ok2 else {"ok": False}
+        dist.all_gather_object(g2, payload2, group=comm_group)
+        if not all(x and x["ok"] for x in g2):
+            cleanup_local()
+            return None
+
+        # Phase 3: enable peer access and import peer IPC memory & hardware notifies.
+        peer_info = g2[peer]
+        peer_ptrs = []
+        peer_keys = []
+        peer_ready = [[0] * _PEER_MAX_CHUNKS for _ in range(2)]
+        peer_done = [0, 0]
+        ok3 = False
+        try:
+            rc = int(lib.enable_peer_access(peer_dev))
+            if rc != 0:
+                raise RuntimeError(f"aclrtDeviceEnablePeerAccess({peer_dev}) rc={rc}")
+            for pk in peer_info["bufs"]:
+                peer_ptrs.append(int(lib.import_ipc_mem(pk)))
+                peer_keys.append(pk)
+            for b in range(2):
+                peer_done[b] = int(lib.import_notify(peer_info["done"][b]))
+                for c in range(_PEER_MAX_CHUNKS):
+                    peer_ready[b][c] = int(lib.import_notify(peer_info["ready"][b][c]))
+            ok3 = True
+        except Exception as exc:
+            print(f"[H3] peer_hbm_gate import fallback rank={rank}: {exc}", flush=True)
+            ok3 = False
+
+        g3 = [None, None]
+        dist.all_gather_object(g3, ok3, group=comm_group)
+        if not all(g3):
+            for h in peer_done:
+                if h and hasattr(lib, "destroy_notify"):
+                    try:
+                        lib.destroy_notify(h)
+                    except Exception:
+                        pass
+            for row in peer_ready:
+                for h in row:
+                    if h and hasattr(lib, "destroy_notify"):
+                        try:
+                            lib.destroy_notify(h)
+                        except Exception:
+                            pass
+            for pk in peer_keys:
+                if pk and hasattr(lib, "close_ipc_mem"):
+                    try:
+                        lib.close_ipc_mem(pk)
+                    except Exception:
+                        pass
+            cleanup_local()
+            return None
+
+        print(f"[H3] peer_hbm_gate active rank={rank} dev={my_dev}->{peer_dev} aiv={full_aiv} "
+              f"max_rows={rows_cap} sio={use_sio} attr_rc={attr_rcs}", flush=True)
+        return cls(lib, loc_bufs, peer_ptrs, peer_keys, my_ready, peer_ready,
+                   my_done, peer_done, full_aiv, rows_cap)
 
 
 def project_chunks(x, weight, reduce_async, chunks, mm_fn=None, out_dim=None):
@@ -160,7 +425,6 @@ def _get_p2p_scratch(scratch, r):
     return pair[0][:n], pair[1][:n]
 
 
-
 def p2p_slices(n, chunks, is_fc2=False):
     """Non-uniform 256-aligned chunk slices tailored to mm vs p2p+gate balance."""
     if os.getenv("H3_P2P_TAPER", "1") != "1" or n <= 20000:
@@ -198,6 +462,67 @@ def p2p_overlap_cores(is_fc2=False, n=0):
     # Verified on 40-AIV & 48-AIV TP2 audit (f9b757.log): avoids the 10-core fc2 & 14-core out_proj cliffs on 9362.
     target = (12 if n > 35000 else 14) if is_fc2 else (20 if n > 35000 else 16)
     return max(1, min(full, target))
+
+
+def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None):
+    """Zero-copy Direct Peer-HBM overlap with CANN hardware cross-die notifies."""
+    r, g, w, shift, scale, idx, eps = args
+    n = len(x)
+    is_fc2 = x.shape[1] != 3584
+    slices, av_mid, av_tail = peer_hbm_plan(n, is_fc2=is_fc2, full_aiv=peer_ctx.full_aiv)
+    bi = peer_ctx.ping & 1
+    peer_ctx.ping += 1
+    loc = peer_ctx.loc_bufs[bi][:n]
+    peer_ptr = peer_ctx.peer_ptrs[bi]
+    lib = peer_ctx.lib
+    evs = peer_ctx.evs
+    ev_done = peer_ctx.ev_done
+    my_ready = peer_ctx.my_ready[bi]
+    peer_ready = peer_ctx.peer_ready[bi]
+
+    o = torch.empty_like(r)
+    # Only the output of the attention projection feeds FC1.
+    y = pad256.gate_output(r) if not is_fc2 and pad256.enabled(r) else torch.empty_like(r)
+    step_i = idx.element_size() // 4
+    gs, hs, ss = g.stride(0), shift.stride(0), scale.stride(0)
+    eps_f = float(eps)
+    last = len(slices) - 1
+    main = torch.npu.current_stream()
+    try:
+        if peer_ctx.used[bi]:
+            lib.queued_wait_notify(peer_ctx.my_done[bi])
+        for ci, sl in enumerate(slices):
+            if mm_fn is not None:
+                mm_fn(x[sl], loc[sl])
+            else:
+                torch.mm(x[sl], weight.t(), out=loc[sl])
+            lib.queued_record_notify(peer_ready[ci])
+            evs[ci].record(main)
+        with torch.npu.stream(side):
+            for ci, sl in enumerate(slices):
+                side.wait_event(evs[ci])
+                lib.queued_wait_notify(my_ready[ci])
+                av = av_tail if ci == last else av_mid
+                lib.queued_gate_p2p_peer(
+                    av,
+                    (r[sl], g, loc[sl], w, shift, scale, idx[sl], o[sl], y[sl]),
+                    peer_ptr + sl.start * _PEER_COLS * 2,
+                    sl.stop - sl.start,
+                    step_i,
+                    eps_f,
+                    gs,
+                    hs,
+                    ss,
+                )
+            lib.queued_record_notify(peer_ctx.peer_done[bi])
+            ev_done.record(side)
+        peer_ctx.used[bi] = True
+    except BaseException:
+        side.synchronize()
+        raise
+    finally:
+        main.wait_event(ev_done)
+    return o, y
 
 
 def project_gated_p2p(x, weight, p2p_swap, chunks, args, side, scratch=None, comm=None, mm_fn=None):
@@ -260,14 +585,19 @@ def enable_overlap(pipeline, chunks):
 
     if getattr(pipeline, "_h3_chunked", False):
         return
-    group = get_tp_group().device_group
+    tp = get_tp_group()
+    group = tp.device_group
     if dist.get_world_size(group) != 2:
         raise RuntimeError("H3_REDUCE_CHUNKS requires TP2")
 
     gated = gate_enabled() and chunks >= 2
     use_p2p = gated and p2p_enabled()
     peer_rank = dist.get_global_rank(group, 1 - dist.get_rank(group)) if use_p2p else -1
-    comm_stream = torch.npu.Stream() if use_p2p else None
+    peer_ctx = None
+    if use_p2p and peer_hbm_enabled():
+        obj_group = getattr(tp, "cpu_group", None) or group
+        peer_ctx = PeerHBMContext.try_create(group, obj_group=obj_group)
+    comm_stream = torch.npu.Stream() if (use_p2p and peer_ctx is None) else None
     p2p_scratch = {}
     seen = set()
     logged_chunks = set()
@@ -323,6 +653,15 @@ def enable_overlap(pipeline, chunks):
                             torch.npu.empty_cache()
                             mem_probe(pipeline._dit_rank, "after_empty_cache")
                     if use_p2p:
+                        if peer_ctx is not None and peer_ctx.can_run(
+                                args[0], args[1], args[2], args[3], args[4], args[5]):
+                            pair = project_gated_peer(x, layer.weight, args, ctx[2], peer_ctx, mm_fn=mm_fn)
+                            if (name, len(x), "peer_hbm") not in seen:
+                                sls, av_m, av_t = peer_hbm_plan(len(x), is_fc2=is_fc2, full_aiv=peer_ctx.full_aiv)
+                                print(f"[H3] peer_hbm_overlap {name} chunks={len(sls)} rows={len(x)} "
+                                      f"aiv={av_m}/{av_t}", flush=True)
+                                seen.add((name, len(x), "peer_hbm"))
+                            return (pair, None) if layer.return_bias else pair
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
                         pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch,
                                                  comm=comm_stream, mm_fn=mm_fn)
@@ -346,4 +685,5 @@ def enable_overlap(pipeline, chunks):
     for block in pipeline.transformer.blocks:
         wrap(block.attn.out_proj, "out_proj")
         wrap(block.mlp.fc2, "fc2")
+    pipeline._h3_peer_ctx = peer_ctx
     pipeline._h3_chunked = True
