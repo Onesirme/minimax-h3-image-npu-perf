@@ -16,6 +16,12 @@ import os
 import torch
 
 
+def _pos_tensor(info):
+    if isinstance(info, dict):
+        info = info.get("position_ids")
+    return info if torch.is_tensor(info) else None
+
+
 def _contiguous_spans(pos_cpu):
     """Return list of (dst_start, dst_end, src_start, src_end) for strictly increasing runs."""
     vals = pos_cpu.reshape(-1).tolist()
@@ -163,9 +169,12 @@ def install_step_fast(model, table=None):
                 clear()
                 state["key"] = wave_key
                 # Verify disjoint partition on CPU once at step 0 (zero NPU sync)
-                t_cpu = text_pos_info.detach().cpu() if torch.is_tensor(text_pos_info) else None
-                i_cpu = img_pos_info.detach().cpu() if torch.is_tensor(img_pos_info) else None
-                a_empty = audio_pos_info is None or (torch.is_tensor(audio_pos_info) and audio_pos_info.numel() == 0)
+                t_ten = _pos_tensor(text_pos_info)
+                i_ten = _pos_tensor(img_pos_info)
+                a_ten = _pos_tensor(audio_pos_info)
+                t_cpu = t_ten.detach().cpu() if t_ten is not None else None
+                i_cpu = i_ten.detach().cpu() if i_ten is not None else None
+                a_empty = a_ten is None or a_ten.numel() == 0
                 if a_empty and t_cpu is not None and i_cpu is not None:
                     state["spans"] = _verify_partition(t_cpu, i_cpu, seq_len)
             state["active"] = True
@@ -177,9 +186,10 @@ def install_step_fast(model, table=None):
         else:
             clear()
 
-        # Zero-sync StepTable hint from CPU unique_timesteps
+        # Zero-sync StepTable hint: respect caller-supplied hint (e.g. denoise_pair)
+        # or extract from CPU unique_timesteps if available.
         t_hint_set = False
-        if table is not None and hasattr(table, "set_step_hint"):
+        if table is not None and hasattr(table, "set_step_hint") and getattr(table, "_step_hint", None) is None:
             ut = kwargs.get("unique_timesteps")
             if torch.is_tensor(ut) and ut.device.type == "cpu":
                 t_key = tuple(round(float(v), 7) for v in ut.reshape(-1).tolist())

@@ -154,5 +154,19 @@ class StepFastTest(unittest.TestCase):
         self.assertFalse(state["active"])
 
 
+    def test_dict_pos_info_activates_slice_copy(self):
+        from step_fast import _pos_tensor, _verify_partition
+        t_pos = torch.tensor([0, 1, 2, 7, 8, 9])
+        i_pos = torch.tensor([3, 4, 5, 6, 10, 11, 12, 13])
+        a_pos = torch.empty((0,), dtype=torch.long)
+        self.assertIs(_pos_tensor({"position_ids": t_pos}), t_pos)
+        self.assertIs(_pos_tensor(i_pos), i_pos)
+        self.assertIs(_pos_tensor({"position_ids": a_pos}), a_pos)
+        spans = _verify_partition(_pos_tensor({"position_ids": t_pos}), _pos_tensor({"position_ids": i_pos}), 14)
+        self.assertIsNotNone(spans)
+        t_spans, i_spans = spans
+        self.assertEqual(t_spans, [(0, 3, 0, 3), (7, 10, 3, 6)])
+        self.assertEqual(i_spans, [(3, 7, 0, 4), (10, 14, 4, 8)])
+
 if __name__ == "__main__":
     unittest.main()

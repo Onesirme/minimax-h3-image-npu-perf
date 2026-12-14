@@ -149,6 +149,8 @@ def _cpu_noise(p, image, h, w):
 
 def _wave_noise(pipeline, parsed, image):
     """Only the same-canvas, reference-free CPU RNG path can share this draw."""
+    if os.getenv("H3_WAVE_NOISE", "0") != "1":
+        return None
     group = pipeline._vae_group
     if (len(parsed) < 2 or group is None or dist.get_world_size(group) != 2
             or any(p["generator_device"] != "cpu" for p in parsed)):
@@ -220,12 +222,20 @@ def denoise_pair(pipeline, parsed, image):
         with pipeline._resident_dit_layers_on_device(), pipeline.progress_bar(total=steps) as bar:
             if os.environ.get("H3_NZ") == "1":
                 ensure_layout(pipeline)
+            table = getattr(pipeline, "_h3_table", None)
             args = _wave_kwargs(minimax_h3_batched_forward_kwargs, branches, rows, audio, image, 1.0 - sigmas[0])
             for step in range(steps):
                 image.check_request_cancellation()
+                t_val = 1.0 - sigmas[step]
                 if step:
-                    _update_wave_kwargs(args, rows, 1.0 - sigmas[step])
-                velocity, _ = pipeline.transformer(pdd_step=step, **args)
+                    _update_wave_kwargs(args, rows, t_val)
+                if table is not None and hasattr(table, "set_step_hint"):
+                    table.set_step_hint((round(float(t_val), 7),))
+                try:
+                    velocity, _ = pipeline.transformer(pdd_step=step, **args)
+                finally:
+                    if table is not None and hasattr(table, "set_step_hint"):
+                        table.set_step_hint(None)
                 for target, update in zip(rows, velocity.split([r.shape[0] for r in rows])):
                     image._euler_target_step(target, update, 0, delta[step])
                 bar.update()

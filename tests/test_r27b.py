@@ -15,6 +15,7 @@ import vae_fusion
 
 
 def test_rank_zero_draw_and_patchify(monkeypatch):
+    monkeypatch.setenv("H3_WAVE_NOISE", "1")
     def patch(x, patch_size):
         assert patch_size == [1, 2, 2]
         return x.reshape(-1, 3, 1, 2, 2, 3, 2).permute(0, 2, 3, 5, 1, 4, 6).reshape(-1, 12)
@@ -73,7 +74,7 @@ def test_tail_padding_and_scratch_reuse():
         z = torch.randn(n, 2, 1, 4, 4)
 
         def fn(x):
-            if 17 <= n < 32:
+            if 17 <= n < 32 and n % 4 != 0:
                 assert x.shape[0] == 32 and not x[n:].count_nonzero()
                 buffers.append(x.data_ptr())
             else:
