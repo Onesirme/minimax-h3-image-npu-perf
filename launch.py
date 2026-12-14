@@ -184,18 +184,35 @@ def main():
             if _library() is None:
                 os.environ["H3_FUSED_PNG"] = "0"
                 print("[H3] pack_rgb unavailable, using direct_png", flush=True)
+        builders = []
         if os.environ["H3_ASCENDC"] == "1":
             from plugin.ascendc_runtime import load
-            load(build=True)
+            builders.append(load)
         if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1" or os.getenv("H3_CATLASS_OUT_FC2", "0") == "1":
             from plugin.catlass_fc1 import load as load_fc1
-            load_fc1(build=True)
+            builders.append(load_fc1)
         if os.environ["H3_CATLASS_QKV_PACK"] == "1":
             from plugin.catlass_qkv import load as load_qkv
-            load_qkv(build=True)
+            builders.append(load_qkv)
         if os.getenv("H3_M12_FA", "0") == "1":
             from plugin.catlass_fa import load as load_fa
-            load_fa(build=True)
+            builders.append(load_fa)
+        if len(builders) > 1:
+            try:
+                cpus = len(os.sched_getaffinity(0))
+            except AttributeError:
+                cpus = os.cpu_count() or 1
+            workers = max(1, min(len(builders), cpus))
+            if workers > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for fut in [pool.submit(fn, build=True) for fn in builders]:
+                        fut.result()
+            else:
+                for fn in builders:
+                    fn(build=True)
+        elif builders:
+            builders[0](build=True)
         os.execv(sys.executable, cmd)
 
 
