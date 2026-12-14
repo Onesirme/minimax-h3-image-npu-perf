@@ -187,7 +187,7 @@ class PeerHBMContext:
             return None
 
         # Phase 2: check peer access & export local IPC ping-pong buffers + hardware notifies.
-        rows_cap = int(max_rows if max_rows is not None else os.getenv("H3_PEER_HBM_MAX_ROWS", "49920"))
+        rows_cap = int(max_rows if max_rows is not None else os.getenv("H3_PEER_HBM_MAX_ROWS", "51200"))
         use_sio = 1 if os.getenv("H3_PEER_HBM_SIO", "1") == "1" else 0
         loc_bufs = []
         loc_keys = []
@@ -594,10 +594,9 @@ def enable_overlap(pipeline, chunks):
     use_p2p = gated and p2p_enabled()
     peer_rank = dist.get_global_rank(group, 1 - dist.get_rank(group)) if use_p2p else -1
     peer_ctx = None
-    if use_p2p and peer_hbm_enabled():
-        obj_group = getattr(tp, "cpu_group", None) or group
-        peer_ctx = PeerHBMContext.try_create(group, obj_group=obj_group)
-    comm_stream = torch.npu.Stream() if (use_p2p and peer_ctx is None) else None
+    peer_init_done = not (use_p2p and peer_hbm_enabled())
+    obj_group = (getattr(tp, "cpu_group", None) or group) if use_p2p else None
+    comm_stream = None
     p2p_scratch = {}
     seen = set()
     logged_chunks = set()
@@ -615,7 +614,7 @@ def enable_overlap(pipeline, chunks):
 
         @wraps(native)
         def run(x):
-            nonlocal warm_gate
+            nonlocal warm_gate, peer_ctx, peer_init_done, comm_stream
             mm_fn = getattr(layer, "_h3_m25_mm", None)
             w_shape = getattr(layer, "_h3_m25_shape", layer.weight.shape)
             if (torch.is_grad_enabled() or x.device.type != "npu"
@@ -653,6 +652,10 @@ def enable_overlap(pipeline, chunks):
                             torch.npu.empty_cache()
                             mem_probe(pipeline._dit_rank, "after_empty_cache")
                     if use_p2p:
+                        if not peer_init_done:
+                            peer_init_done = True
+                            peer_ctx = PeerHBMContext.try_create(group, obj_group=obj_group)
+                            pipeline._h3_peer_ctx = peer_ctx
                         if peer_ctx is not None and peer_ctx.can_run(
                                 args[0], args[1], args[2], args[3], args[4], args[5]):
                             pair = project_gated_peer(x, layer.weight, args, ctx[2], peer_ctx, mm_fn=mm_fn)
@@ -662,6 +665,8 @@ def enable_overlap(pipeline, chunks):
                                       f"aiv={av_m}/{av_t}", flush=True)
                                 seen.add((name, len(x), "peer_hbm"))
                             return (pair, None) if layer.return_bias else pair
+                        if comm_stream is None:
+                            comm_stream = torch.npu.Stream()
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
                         pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch,
                                                  comm=comm_stream, mm_fn=mm_fn)
