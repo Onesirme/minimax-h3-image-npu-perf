@@ -56,6 +56,37 @@ def _row_projection(proj, x, owner):
     return out
 
 
+def _peer_ready(ctx):
+    return ctx is not None and bool(ctx.loc_bufs) and all(ctx.used) and (ctx.ping & 1) == 0
+
+
+@torch.no_grad()
+def precapture_text_graphs(pipeline):
+    """Prime the TP2 text buckets once, after DiT initializes both peer slots."""
+    encoder = getattr(pipeline, "text_encoder", None)
+    model = getattr(encoder, "text_model", None)
+    ctx = getattr(pipeline, "_h3_peer_ctx", None)
+    if (not getattr(model, "_h3_text_graph", False)
+            or getattr(model, "_h3_text_precaptured", False)
+            or os.getenv("H3_TEXT_GRAPH", "1") != "1"
+            or os.getenv("H3_TEXT_PEER_HBM", "1") != "1"
+            or getattr(pipeline, "text_encoder_tp_size", 1) != 2
+            or getattr(pipeline, "_model_cpu_offload_modules", None)
+            or not _peer_ready(ctx)
+            or pipeline._uses_manual_component_offload(encoder)):
+        return
+
+    device = ctx.loc_bufs[0].device
+    # Use the normal graph path and stream. Each layer consumes two peer slots.
+    for length in (128, 256, 384, 512):
+        if 3 * length * 5120 > ctx.loc_bufs[0].numel():
+            break
+        embeds = torch.zeros((3, length, 5120), dtype=torch.bfloat16, device=device)
+        positions = torch.arange(length, device=device).view(1, 1, -1).expand(3, 3, -1)
+        model(embeds, positions)
+    model._h3_text_precaptured = True
+
+
 def install_text_fusion(pipeline):
     if os.getenv("H3_TEXT_FUSION", "0") != "1":
         return False
@@ -125,6 +156,7 @@ def install_text_fusion(pipeline):
         orig_model_fwd = model.forward
         inv_freq_cache = {}
         graph_cache = {}
+        pool = None
 
         def _get_inv_freq(device):
             inv = inv_freq_cache.get(device)
@@ -136,6 +168,7 @@ def install_text_fusion(pipeline):
         @wraps(orig_model_fwd)
         def model_fwd(inputs_embeds, positions, *, visual_pos_masks=None,
                       deepstack_visual_embeds=None, rotary_inv_freq=None):
+            nonlocal pool
             if (torch.is_grad_enabled() or visual_pos_masks is not None
                     or deepstack_visual_embeds is not None
                     or inputs_embeds.ndim != 3 or inputs_embeds.dtype != torch.bfloat16
@@ -149,7 +182,7 @@ def install_text_fusion(pipeline):
                 )
             ctx = getattr(owner(), "_h3_peer_ctx", None) if owner is not None else None
             bsz, seqlen, hdim = inputs_embeds.shape
-            if (ctx is None or not ctx.loc_bufs or not all(ctx.used) or (ctx.ping & 1) != 0
+            if (not _peer_ready(ctx)
                     or bsz not in (1, 2, 3) or not (1 <= seqlen <= 512) or hdim != 5120):
                 inv = rotary_inv_freq if rotary_inv_freq is not None else _get_inv_freq(positions.device)
                 return orig_model_fwd(
@@ -186,7 +219,10 @@ def install_text_fusion(pipeline):
                 st_c = cos.clone()
                 st_s = sin.clone()
                 graph = torch.npu.NPUGraph()
-                with torch.npu.graph(graph):
+                if pool is None:
+                    pool = torch.npu.graph_pool_handle()
+                # Serialized replays clone their output before another bucket runs.
+                with torch.npu.graph(graph, pool=pool):
                     h = st_h
                     for dec in layers:
                         h = dec(h, position_embeddings=(st_c, st_s))
@@ -203,6 +239,7 @@ def install_text_fusion(pipeline):
             return st_out[:bsz, :seqlen].clone()
 
         model.forward = model_fwd
+        model._h3_text_graph = True
 
     model._h3_text_fused = True
     print(f"[H3] text_fusion installed: attn={fused_attn} mlp={fused_mlp} (fused QKV + GateUp + npu_swiglu)", flush=True)

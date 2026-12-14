@@ -148,6 +148,8 @@ def prepare_dit_layout(pipeline):
             table.finish()
         from tp_overlap import maybe_trim_reserved
         maybe_trim_reserved(getattr(self, "_dit_rank", -1), "post_denoise", limit_gib=52.0)
+        from text_fusion import precapture_text_graphs
+        precapture_text_graphs(self)
         return result
     denoise._h3_nz = True
     pipeline._denoise = denoise

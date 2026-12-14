@@ -490,7 +490,7 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
     last = len(slices) - 1
     main = torch.npu.current_stream()
     try:
-        if not is_fc2 and post_cb is not None:
+        if post_cb is not None:
             peer_ctx.ev_start.record(main)
         if peer_ctx.used[bi]:
             lib.queued_wait_notify(peer_ctx.my_done[bi])
@@ -503,7 +503,7 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
             evs[ci].record(main)
         strassen_state = None
         with torch.npu.stream(side):
-            if not is_fc2 and post_cb is not None:
+            if post_cb is not None:
                 side.wait_event(peer_ctx.ev_start)
                 strassen_state = post_cb("init", y, av_tail)
             for ci, sl in enumerate(slices):

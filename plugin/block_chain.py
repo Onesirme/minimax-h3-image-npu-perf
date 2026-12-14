@@ -154,7 +154,8 @@ def install_chain(model, ops):
                 next_params = following.adaln_proj(t_emb)
                 return gate_args(x, gate2, following.norm1, *next_params[:2], idx)
 
-            h = consume(block.mlp, block.mlp.fc2, prepare, side, h)
+            h = consume(block.mlp, block.mlp.fc2, prepare, side, h,
+                        post_cb=getattr(following.attn, "_h3_strassen_prep", None))
             if isinstance(h, tuple):
                 return Prepared((*h, next_params))
             return x, gate2, h

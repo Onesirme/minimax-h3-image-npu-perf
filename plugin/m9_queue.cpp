@@ -89,7 +89,7 @@ static PyObject* strassen_apre(PyObject*, PyObject* args) {
 static PyObject* strassen_fc1(PyObject*, PyObject* args) {
     PyObject* tensors;
     unsigned int cap_hm, s0, hm0, s1, hm1, s2, hm2;
-    int cores = 0;
+    int cores = m9cores();
     if (!PyArg_ParseTuple(args, "OIIIIIII|i", &tensors, &cap_hm, &s0, &hm0, &s1, &hm1, &s2, &hm2, &cores))
         return nullptr;
     std::array<uint8_t*, 7> p;

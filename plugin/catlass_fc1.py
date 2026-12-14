@@ -246,7 +246,7 @@ def install(mlp):
                 (x, ws['ws_a'], w, ws['ws_b'], y, ws['ws_tile'], ws['c_save']),
                 ws['cap_hm'],
                 sp_args[0], sp_args[1], sp_args[2], sp_args[3], sp_args[4], sp_args[5],
-                0,
+                cores,
             )
             if tails:
                 if len(tails) == 1:

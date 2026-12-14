@@ -70,6 +70,80 @@ def unpack(w):
     return w.view(k1, n1*16, 16).transpose(0, 1).contiguous().view(n1*16, k1*16)
 
 
+STRASSEN_FLAG = 'H3_STRASSEN_QKV'
+_strassen_ws = {}
+
+
+def pack_strassen(w):
+    """Split each Q/K/V group at head 14, then pack K-major quadrants in nZ."""
+    import torch
+    if w.shape != (10752, 5376):
+        raise ValueError('expected QKV weight [10752,5376]')
+    halves = w.reshape(3, 2, 1792, 5376).transpose(0, 1).contiguous().view(2, 5376, 5376)
+    return torch.stack([pack(half[:, k:k+2688]) for k in (0, 2688) for half in halves])
+
+
+def unpack_strassen(w):
+    import torch
+    if w.shape != (4, 168, 336, 16, 16):
+        raise ValueError('expected four nZ QKV quadrants')
+    halves = torch.stack([torch.cat((unpack(w[i]), unpack(w[i+2])), 1) for i in range(2)])
+    return halves.view(2, 3, 1792, 5376).transpose(0, 1).contiguous().view(10752, 5376)
+
+
+def _get_strassen_ws(device, dtype, cores, need_hm):
+    import torch
+    # R42 owns the larger B buffer. QKV uses its contiguous prefix between FC1 calls.
+    fc1 = sys.modules.get('catlass_fc1') or sys.modules.get('plugin.catlass_fc1')
+    shared = getattr(fc1, '_strassen_ws', None)
+    if shared is not None:
+        ws = shared.get(device)
+        if ws is not None and ws['cap_hm'] >= need_hm:
+            return ws
+        return fc1._get_strassen_ws(device, dtype, cores, need_hm)
+    ws = _strassen_ws.get(device)
+    if ws is None:
+        ws = dict(ws_b=torch.empty((4, 168, 336, 16, 16), dtype=dtype, device=device),
+                  ws_tile=torch.empty((cores, 2, 128, 256), dtype=dtype, device=device),
+                  cap_hm=0)
+        _strassen_ws[device] = ws
+    if 'ws_a' not in ws or need_hm > ws['cap_hm']:
+        cap = max(25344, (need_hm + 127) // 128 * 128)
+        ws['ws_a'] = torch.empty((4, cap, 2688), dtype=dtype, device=device)
+        ws['cap_hm'] = cap
+    return ws
+
+
+def _spans(totals):
+    src = dst = 0
+    spans = []
+    for total in totals:
+        hm = total // 256 * 128
+        spans.append((src, src + total, hm, dst))
+        src += total
+        dst += hm
+    return spans
+
+
+def _prep_spans(rows):
+    wave = sys.modules.get('image_wave')
+    layout = getattr(wave, '_layout', None)
+    raw = (layout.get() or {}).get(rows) if layout is not None else None
+    if raw is None:
+        return _spans([rows]) if 16384 <= rows < 32768 else None
+    if not 1 <= len(raw) <= 3:
+        return None
+    spans = _spans([e-s for s, e, *_ in raw])
+    if spans[-1][1] != rows or any((s, e) != sp[:2] or e <= s
+                                   for (s, e, *_), sp in zip(raw, spans)):
+        return None
+    return spans
+
+
+def _schedule(cores):
+    return (3, 4) if cores <= 20 else (2, 3)
+
+
 def install(attn):
     """Install once on an inference shard used exclusively by the packed projection."""
     import torch
@@ -88,7 +162,56 @@ def install(attn):
     if cores <= 0:
         return False
     raw = torch_npu.npu_format_cast(w.data, 2) if torch_npu.get_npu_format(w) == 29 else w.data
-    w.data = pack(raw)
+    use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1'
+    w.data = pack_strassen(raw) if use_strassen else pack(raw)
+
+    def strassen_prep(phase, *pargs):
+        if phase == 'init':
+            y, av_cores = pargs
+            if (y.ndim != 2 or y.shape[1] != 5376 or not 0 < len(y) <= 98304
+                    or not y.is_contiguous() or y.dtype != w.dtype or y.device != w.device):
+                return None
+            spans = _prep_spans(len(y))
+            if not spans or not any(sp[2] for sp in spans):
+                return None
+            total_hm = sum(sp[2] for sp in spans)
+            ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
+            lib.strassen_bpre((w, ws['ws_b']), av_cores)
+            return dict(y_ptr=y.data_ptr(), y_len=len(y), spans=spans, ws=ws,
+                        total_hm=total_hm, launched=[not sp[2] for sp in spans])
+        if phase == 'chunk':
+            state, y, sl_stop, av_cores = pargs
+            if state is None or state['y_ptr'] != y.data_ptr() or state['y_len'] != len(y):
+                return
+            ws = state['ws']
+            for i, (s, _, hm, dst) in enumerate(state['spans']):
+                if not state['launched'][i] and sl_stop >= s + 2 * hm:
+                    lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm, av_cores)
+                    state['launched'][i] = True
+
+    def project_strassen(x, totals, tensors, meta, fp16):
+        spans = _spans(totals)
+        state = getattr(x, '_h3_strassen_state', None)
+        if state is not None:
+            del x._h3_strassen_state
+        total_hm = sum(sp[2] for sp in spans)
+        if (state is not None and state['y_ptr'] == x.data_ptr() and state['y_len'] == len(x)
+                and state['spans'] == spans and all(state['launched'])):
+            ws = state['ws']
+        else:
+            state = None
+            ws = _get_strassen_ws(w.device, w.dtype, cores, 0)
+        args = (tensors + (ws['ws_tile'], ws['ws_a'], ws['ws_b']), meta,
+                attn.q_norm.variance_epsilon, fp16, ws['cap_hm'], cores, *_schedule(cores))
+        if state is None:
+            return lib.pack(*args, 3)
+        if total_hm:
+            lib.pack(*args, 1)
+        if meta[2] > 2 * total_hm:
+            lib.pack(*args, 2)
+
+    if use_strassen:
+        attn._h3_strassen_prep = strassen_prep
 
     def project(x, table, requests, v_fp16=True):
         """Input rows are concatenated unpadded requests (total, used, pad).
@@ -121,9 +244,12 @@ def install(attn):
         q = x.new_empty((m*28, 128))
         k = torch.empty_like(q)
         v = torch.empty_like(q, dtype=torch.float16 if int(v_fp16) else torch.bfloat16)
-        ws = x.new_empty((cores, 2, 128, 256))
-        lib.launch((x, w, qw, kw, table, q, k, v, ws), meta,
-                   attn.q_norm.variance_epsilon, int(v_fp16))
+        tensors = (x, w, qw, kw, table, q, k, v)
+        if use_strassen:
+            project_strassen(x, totals, tensors, meta, int(v_fp16))
+        else:
+            ws = x.new_empty((cores, 2, 128, 256))
+            lib.launch(tensors + (ws,), meta, attn.q_norm.variance_epsilon, int(v_fp16))
         return tuple(tuple(t[(end-pad)*28:end*28].view(1, 28, pad, 128)
                            for t in (q, k, v)) for end, (_, _, pad) in zip(ends, requests))
 
@@ -132,7 +258,7 @@ def install(attn):
         if 'fallback' not in _seen:
             print(f'[H3] CATLASS QKV+Pack fallback shape={tuple(x.shape)}', flush=True)
             _seen.add('fallback')
-        y = torch.mm(x.reshape(-1, 5376), unpack(w).t())
+        y = torch.mm(x.reshape(-1, 5376), (unpack_strassen(w) if use_strassen else unpack(w)).t())
         return y.view(*x.shape[:-1], 10752), None
 
     layer.forward = fallback

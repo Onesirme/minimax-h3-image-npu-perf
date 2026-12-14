@@ -667,9 +667,9 @@ extern "C" int m9_strassen_fc1(void* stream, uint8_t* x, uint8_t* ws_a, uint8_t*
                                uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores) {
     if (cores <= 0) cores = m9cores();
     if (cores <= 20)
-        strassen_fc1_swiglu_spans<2, 4><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
+        strassen_fc1_swiglu_spans<2, 6><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
     else
-        strassen_fc1_swiglu_spans<4, 3><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
+        strassen_fc1_swiglu_spans<2, 3><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, cap_hm, s0, hm0, s1, hm1, s2, hm2);
     return 0;
 }
 extern "C" int m9_fc1_tail(void* stream, uint8_t* x, uint8_t* w_quads, uint8_t* y, uint8_t* ws, uint32_t m_rows, int cores) {
