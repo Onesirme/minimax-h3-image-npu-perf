@@ -123,6 +123,9 @@ def ensure_layout(self):
             from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import minimax_h3_image_run_sigmas
             self._h3_table.prefill(self.transformer.time_embedder, minimax_h3_image_run_sigmas(self.pdd_sigmas),
                                    self.device)
+        if os.getenv("H3_STEP_FAST", "1") == "1":
+            from step_fast import install_step_fast
+            install_step_fast(self.transformer, getattr(self, "_h3_table", None))
         self._h3_nz_ready = True
         print(f"[H3] FRACTAL_NZ: converted {count} BF16 DiT projection weights "
               f"(CATLASS FC1+SwiGLU={fused_fc1}, CATLASS QKV+Pack={fused_qkv}, CATLASS Out/FC2={cat_mm})", flush=True)

@@ -23,6 +23,8 @@ class StepTable:
         self.hits = self.misses = 0
         self.current = self.embedding = self.signature = None
         self.used = 0
+        self.fast_steps = {}
+        self._step_hint = None
         # Versioned CPU masters also work when vLLM loaded inference tensors.
         with torch.inference_mode(False), torch.no_grad():
             for layer in layers.values():
@@ -36,13 +38,25 @@ class StepTable:
                         self.released_bytes += old.nbytes
                     del old
 
+    def set_step_hint(self, t_key):
+        self._step_hint = t_key
+
     def prepare(self, embedding):
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
             raise RuntimeError("H3 AdaLN placement requires frozen eager inference")
         self.current = self.embedding = None
+        hint = self._step_hint
+        if hint is not None and embedding.ndim == 2 and len(embedding) == len(hint):
+            fast_key = (hint, str(embedding.device))
+            rows = self.fast_steps.get(fast_key)
+            if rows is not None:
+                self.hits += 1
+                self.embedding, self.current = embedding, rows
+                return
         signature = tuple(self.cache._signature(m) for m in self.layers.values())
         if signature != self.signature:
             self.entries.clear()
+            self.fast_steps.clear()
             self.used = 0
             self.signature = signature
         settings = self.cache._numerical_settings(embedding.device.type)
@@ -74,6 +88,8 @@ class StepTable:
                 self.entries[key] = rows
                 self.used += size
         self.embedding, self.current = embedding, rows
+        if hint is not None and embedding.ndim == 2 and len(embedding) == len(hint):
+            self.fast_steps[(hint, str(embedding.device))] = rows
 
     def project(self, name, module, embedding, compute):
         if embedding is not self.embedding or module is not self.layers[name]:
@@ -84,8 +100,13 @@ class StepTable:
         # Startup dummy requests can contain references and use only a
         # prefix of the real grid. Pure text requests have one unique t.
         for sigma in sigmas[:-1]:
+            t_val = round(float(1.0 - sigma), 7)
             step = torch.tensor([1.0 - sigma], dtype=torch.float32, device=device)
-            self.prepare(embed(step))
+            self.set_step_hint((t_val,))
+            try:
+                self.prepare(embed(step))
+            finally:
+                self.set_step_hint(None)
         self.current = self.embedding = None
 
     def finish(self):
