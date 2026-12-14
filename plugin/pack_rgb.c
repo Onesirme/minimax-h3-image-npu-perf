@@ -101,3 +101,30 @@ void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
 void pack_png_stored(const byte *src, unsigned w, unsigned h, byte *dst) {
     write_png(src,w,h,dst,NULL);
 }
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+/* Encode into caller-owned storage. write_png feeds complete triples except
+ * for the final tail, so both the stored and fused paths use identical bytes. */
+void encode_b64(const byte *p, size_t n, char *out) {
+#if defined(__aarch64__)
+    const uint8x16x4_t table = vld1q_u8_x4((const byte *)alphabet);
+    while (n >= 48) {
+        uint8x16x3_t x = vld3q_u8(p);
+        uint8x16x4_t y;
+        y.val[0] = vqtbl4q_u8(table, vshrq_n_u8(x.val[0], 2));
+        y.val[1] = vqtbl4q_u8(table, vsliq_n_u8(vshrq_n_u8(x.val[1], 4),
+                                                vandq_u8(x.val[0], vdupq_n_u8(3)), 4));
+        y.val[2] = vqtbl4q_u8(table, vsliq_n_u8(vshrq_n_u8(x.val[2], 6),
+                                                vandq_u8(x.val[1], vdupq_n_u8(15)), 2));
+        y.val[3] = vqtbl4q_u8(table, vandq_u8(x.val[2], vdupq_n_u8(63)));
+        vst4q_u8((byte *)out, y);
+        p += 48;
+        out += 64;
+        n -= 48;
+    }
+#endif
+    emit(&out, p, n);
+}
