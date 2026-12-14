@@ -63,6 +63,25 @@ class DirectPNG(unittest.TestCase):
                     self.assertEqual((image.mode, image.size), ("RGB", (w, h)))
                     self.assertTrue(np.array_equal(np.asarray(image), np.asarray(Image.fromarray(rgb))))
 
+    def test_fused_slot_bit_exact(self):
+        fn = direct_png._library()
+        self.assertIsNotNone(fn)
+        rng = np.random.default_rng(39)
+        for h, w in ((1, 1), (2, 7), (3, 17), (1, 21845), (255, 85), (4096, 4096)):
+            with self.subTest(shape=(h, w)):
+                rgb = rng.integers(256, size=(h, w, 3), dtype=np.uint8)
+                png = direct_png.direct_png(rgb)
+                if h == 4096:
+                    self.assertEqual(len(png), 50339652)
+                stash = {}
+                key = direct_png._encode_into_slot(fn, None, stash, rgb=rgb)
+                view, release = stash.pop(key)
+                try:
+                    self.assertTrue(view.readonly)
+                    self.assertEqual(view, base64.b64encode(png))
+                finally:
+                    release()
+
     def test_non_rgb_guard(self):
         for array in (np.zeros((2, 3, 4), np.uint8), np.zeros((2, 3), np.uint8),
                       np.zeros((2, 3, 3), np.uint16), np.empty((0, 2, 3), np.uint8)):

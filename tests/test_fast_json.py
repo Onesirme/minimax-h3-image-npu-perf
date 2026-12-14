@@ -191,3 +191,73 @@ class FastJSON(unittest.TestCase):
         baseline = timing(lambda: json.dumps(native))
         fast = timing(lambda: fast_json.serialize(self.result, self.model, self.item))
         print(f"b64_bytes={len(value)} json.dumps_ms={baseline} fast_ms={fast} lt15={fast < 15}")
+
+
+class PostprocessPacing(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_pacing(self):
+        import direct_png
+
+        class Scheduler:
+            waiting = 0
+
+            def num_waiting_requests(self):
+                return self.waiting
+
+            def should_end_admission_wait(self, decision, **kwargs):
+                return True
+
+        scheduler = Scheduler()
+        decision = SimpleNamespace(deadline=0, max_batch=3)
+        direct_png.patch_wait(Scheduler)
+        now = 10.0
+        sleeps = []
+
+        def admit():
+            scheduler.waiting = 3
+            scheduler.should_end_admission_wait(decision, now=now, stable_since=now)
+            scheduler.waiting = 0
+
+        async def sleep(delay):
+            nonlocal now
+            sleeps.append(round(delay, 6))
+            now += delay
+            if scheduler.waiting:
+                admit()
+
+        with patch.object(fast_json, "_admission", None), patch.object(
+                fast_json, "perf_counter", side_effect=lambda: now), patch.object(
+                asyncio, "sleep", side_effect=sleep):
+            await fast_json._pace(.4)
+            admit()
+            now += 13
+            await fast_json._pace(.4)
+            self.assertEqual(sleeps, [])
+            scheduler.waiting = 2
+            await fast_json._pace(.4)
+            self.assertEqual(sleeps, [.02, .4])
+            sleeps.clear()
+            admit()
+            now += .15
+            await fast_json._pace(0)
+            self.assertEqual(sleeps, [])
+            await fast_json._pace(.4)
+            self.assertEqual(sleeps, [.25])
+            now += 24
+            await fast_json._pace(.4)
+            self.assertEqual(sleeps, [.25])
+
+    async def test_bounded_wait(self):
+        import weakref
+
+        class Scheduler:
+            def num_waiting_requests(self):
+                return 1
+
+        scheduler = Scheduler()
+        with patch.object(fast_json, "_admission", (weakref.ref(scheduler), -10)), patch.object(
+                asyncio, "sleep") as sleep:
+            await fast_json._pace(.45)
+            self.assertEqual(sleep.await_count, 3)
+            del scheduler
+            await fast_json._pace(.45)
+            self.assertEqual(sleep.await_count, 3)

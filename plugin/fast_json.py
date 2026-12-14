@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
 import os
+import weakref
 from pathlib import Path
 from time import perf_counter
 
@@ -133,16 +134,48 @@ def _workers():
     return 2
 
 
+# The scheduler and the ASGI loop run in different threads of the API server.
+# Publish the weak reference and timestamp together.
+_admission = None
+
+
+def note_admission(scheduler):
+    global _admission
+    _admission = (weakref.ref(scheduler), perf_counter())
+
+
+async def _pace(pace_s):
+    if not pace_s or _admission is None:
+        return
+    ref, admitted = _admission
+    scheduler = ref()
+    if scheduler is None:
+        return
+    # A result can arrive just before the scheduler admits the next wave.
+    for _ in range(3):
+        if scheduler.num_waiting_requests() == 0 or 0 <= perf_counter() - admitted < pace_s:
+            break
+        await asyncio.sleep(0.02)
+        ref, admitted = _admission
+        if ref() is not scheduler:
+            return
+    elapsed = perf_counter() - admitted
+    if 0 <= elapsed < pace_s:
+        await asyncio.sleep(pace_s - elapsed)
+
+
 class _Postprocess(Response):
     """Defer the synchronous Omni response builder until ASGI can await it."""
 
-    def __init__(self, pool, render_image):
+    def __init__(self, pool, render_image, pace_s=0):
         super().__init__()
+        self.pace_s = pace_s
         self.pool = pool
         self.render_image = render_image
 
     async def __call__(self, scope, receive, send):
         render_image, self.render_image = self.render_image, None
+        await _pace(self.pace_s)
         future = asyncio.get_running_loop().run_in_executor(self.pool, render_image)
         try:
             response = await asyncio.shield(future)
@@ -171,6 +204,7 @@ def install(server):
     pool = None
     if os.getenv("H3_ASYNC_POSTPROC") == "1":
         workers = _workers()
+        pace_s = int(os.getenv("H3_POSTPROC_PACE_MS", "1200")) / 1000 if workers == 1 else 0
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-post")
         print(f"[H3] async_postproc workers={workers}", flush=True)
 
@@ -211,7 +245,7 @@ def install(server):
         request = kwargs.get("request")
         if (pool is not None and getattr(request, "response_format", None) == "b64_json"
                 and (request.output_format or "png") == "png"):
-            return _Postprocess(pool, partial(render_response, *args, **kwargs))
+            return _Postprocess(pool, partial(render_response, *args, **kwargs), pace_s)
         return render(*args, **kwargs)
 
     wrapped._h3_fast_json = True

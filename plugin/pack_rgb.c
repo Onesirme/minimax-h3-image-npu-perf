@@ -56,6 +56,8 @@ static void put(byte *p, uint32_t v) {
     v=htonl(v);
     memcpy(p,&v,4);
 }
+void encode_b64(const byte *p, size_t n, char *out);
+
 static inline void write_png(const byte *src, unsigned w, unsigned h, byte *buf, char *out) {
     memcpy(buf,"\211PNG\r\n\032\n",8);
     memset(buf+26,0,3);
@@ -83,18 +85,19 @@ static inline void write_png(const byte *src, unsigned w, unsigned h, byte *buf,
         used+=5+n; left-=n;
         if (!out) continue;
         size_t aligned=used-used%3;
-        emit(&out,buf,aligned);
+        encode_b64(buf,aligned,out);
+        out+=4*(aligned/3);
         used-=aligned; memmove(buf,buf+aligned,used);
     }
     put(buf+used,ad); put(buf+used+4,crc32(crc,buf+used,4));
     put(buf+used+8,0); memcpy(buf+used+12,"IEND",4);
     put(buf+used+16,crc32(0,buf+used+12,4));
-    if (out) emit(&out,buf,used+20);
+    if (out) encode_b64(buf,used+20,out);
 }
 
 
 void pack_rgb(const byte *src, unsigned w, unsigned h, char *out) {
-    byte buf[65632];
+    _Alignas(64) byte buf[65632];
     write_png(src,w,h,buf,out);
 }
 

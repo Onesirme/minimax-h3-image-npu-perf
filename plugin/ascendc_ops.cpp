@@ -280,6 +280,41 @@ extern "C" __global__ __aicore__ void H3QkvNormRopeLaserPack(
     }
 }
 
+// TP2 text projection partials are BF16. Add in FP32 and round once.
+extern "C" __global__ __aicore__ void H3PeerAddBF16(
+    GM_ADDR loc, GM_ADDR peer, GM_ADDR dst, int numel) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GM(A,loc,B); GM(P,peer,B); GM(Y,dst,B);
+    constexpr int tile = 4096;
+    TPipe pipe;
+    TQue<QuePosition::VECIN,2> inputs;
+    TQue<QuePosition::VECOUT,2> outputs;
+    TBuf<QuePosition::VECCALC> scratch;
+    pipe.InitBuffer(inputs,2,2*tile*sizeof(B));
+    pipe.InitBuffer(outputs,2,tile*sizeof(B));
+    pipe.InitBuffer(scratch,2*tile*sizeof(float));
+    auto x=scratch.Get<float>(), y=x[tile];
+    const int stride=GetBlockNum()*tile;
+    for (int off=GetBlockIdx()*tile; off<numel; off+=stride) {
+        const int count=numel-off<tile ? numel-off : tile;
+        auto in=inputs.AllocTensor<B>();
+        DataCopy(in,A[off],count);
+        DataCopy(in[tile],P[off],count);
+        inputs.EnQue(in);
+        auto pair=inputs.DeQue<B>();
+        F32(x,pair,count);
+        F32(y,pair[tile],count);
+        inputs.FreeTensor(pair);
+        Add(x,x,y,count);
+        auto sum=outputs.AllocTensor<B>();
+        BF(sum,x,count);
+        outputs.EnQue(sum);
+        auto out=outputs.DeQue<B>();
+        DataCopy(Y[off],out,count);
+        outputs.FreeTensor(out);
+    }
+}
+
 extern "C" int aiv() {
     int dev;
     int64_t cores=0;
@@ -301,4 +336,8 @@ extern "C" void pack(int n,void* stream,uint8_t*x,uint8_t*qw,uint8_t*kw,uint8_t*
 }
 extern "C" void unpack(int n,void* stream,uint8_t*x,uint8_t*y,int total,int pad) {
     H3LaserUnpack LAUNCH(n) (x,y,total,pad);
+}
+
+extern "C" void peer_add_bf16(int cores,void* stream,uint8_t* loc,uint8_t* peer,uint8_t* out,int numel) {
+    H3PeerAddBF16 LAUNCH(cores) (loc,peer,out,numel);
 }

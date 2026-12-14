@@ -1,6 +1,7 @@
 """Fused BF16 QKV & GateUp+SwiGLU for MiniMax-H3 Qwen3-VL text encoder on Ascend."""
 from functools import wraps
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -12,6 +13,47 @@ def _install_mlp_nz(mlp, npu):
         if (weight is not None and weight.device.type == "npu" and weight.dtype == torch.bfloat16
                 and tuple(weight.shape) == shape and npu.get_npu_format(weight) != 29):
             weight.data = npu.npu_format_cast(weight.data, 29)
+
+
+def _install_attn_nz(attn, npu):
+    for proj, shape in ((attn.qkv_proj, (5120, 5120)), (attn.o_proj, (5120, 4096))):
+        weight = getattr(proj, "weight", None)
+        if (weight is not None and weight.device.type == "npu" and weight.dtype == torch.bfloat16
+                and tuple(weight.shape) == shape and npu.get_npu_format(weight) != 29):
+            weight.data = npu.npu_format_cast(weight.data, 29)
+
+
+def _row_projection(proj, x, owner):
+    # DiT attaches its context lazily after warmup. Never hold it past teardown.
+    ctx = getattr(owner(), "_h3_peer_ctx", None) if owner is not None else None
+    if (os.getenv("H3_TEXT_PEER_HBM", "1") != "1" or getattr(proj, "bias", None) is not None
+            or ctx is None or not ctx.loc_bufs or getattr(proj, "_tp_size", 1) != 2
+            or not proj.input_is_parallel or proj.output_dtype != torch.bfloat16
+            or x.dtype != torch.bfloat16 or x.device.type != "npu" or not x.is_contiguous()
+            or proj.weight.dtype != x.dtype or proj.weight.shape != (5120, x.shape[-1])
+            or not hasattr(ctx.lib, "queued_peer_add_bf16")):
+        return proj(x)
+    slot = ctx.ping & 1
+    buf = ctx.loc_bufs[slot]
+    rows = x.numel() // x.shape[-1]
+    numel = rows * 5120
+    if not rows or numel > buf.numel() or buf.device != x.device:
+        return proj(x)
+    local = buf.view(-1)[:numel].view(rows, 5120)
+    out = x.new_empty((*x.shape[:-1], 5120))
+    lib = ctx.lib
+    # Same protocol as project_gated_peer. The other rank records our my_done
+    # after its last read. Consume that notification before overwriting the slot.
+    if ctx.used[slot]:
+        lib.queued_wait_notify(ctx.my_done[slot])
+    torch.mm(x.view(rows, -1), proj.weight.t(), out=local)
+    lib.queued_record_notify(ctx.peer_ready[slot][0])
+    lib.queued_wait_notify(ctx.my_ready[slot][0])
+    lib.queued_peer_add_bf16(ctx.full_aiv, (local, out), ctx.peer_ptrs[slot], numel)
+    lib.queued_record_notify(ctx.peer_done[slot])
+    ctx.used[slot] = True
+    ctx.ping += 1
+    return out
 
 
 def install_text_fusion(pipeline):
@@ -31,12 +73,14 @@ def install_text_fusion(pipeline):
     sdpa = enc_mod._scaled_dot_product_attention
     import torch_npu
 
-    npu_rope = os.getenv("H3_TEXT_ROPE_NPU", "0") == "1"
+    owner = weakref.ref(pipeline) if getattr(pipeline, "text_encoder_tp_size", 1) == 2 else None
     fused_attn = 0
     fused_mlp = 0
     for layer in layers:
         attn = getattr(layer, "self_attn", None)
         if attn is not None and hasattr(attn, "qkv_proj") and not is_quant(attn.qkv_proj):
+            if os.getenv("H3_TEXT_ATTN_NZ", "1") == "1":
+                _install_attn_nz(attn, torch_npu)
             orig_attn = attn.forward
 
             @wraps(orig_attn)
@@ -53,15 +97,10 @@ def install_text_fusion(pipeline):
                 key_states = _self.k_norm(key.view(hidden_shape)).transpose(1, 2)
                 value_states = value.view(hidden_shape).transpose(1, 2)
                 cos, sin = position_embeddings
-                if npu_rope:
-                    cos, sin = cos[:, None], sin[:, None]
-                    query_states = torch_npu.npu_rotary_mul(query_states, cos, sin)
-                    key_states = torch_npu.npu_rotary_mul(key_states, cos, sin)
-                else:
-                    query_states, key_states = apply_rope(query_states, key_states, cos, sin)
+                query_states, key_states = apply_rope(query_states, key_states, cos, sin)
                 attn_output = sdpa(query_states, key_states, value_states)
                 attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
-                return _self.o_proj(attn_output)
+                return _row_projection(_self.o_proj, attn_output, owner)
 
             attn.forward = attn_fwd
             fused_attn += 1
@@ -77,7 +116,7 @@ def install_text_fusion(pipeline):
                     return _orig(x)
                 gu = F.linear(x, _self.gate_up_proj.weight)
                 act = torch_npu.npu_swiglu(gu, -1)
-                return _self.down_proj(act)
+                return _row_projection(_self.down_proj, act, owner)
 
             mlp.forward = mlp_fwd
             fused_mlp += 1

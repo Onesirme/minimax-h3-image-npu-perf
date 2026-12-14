@@ -155,8 +155,16 @@ def _b64_pool(size):
     return pool
 
 
-def _encode_into_slot(fn, png, stash):
-    size = 4 * ((len(png) + 2) // 3)
+def _encode_into_slot(fn, png, stash, *, rgb=None):
+    if rgb is None:
+        length = len(png)
+    else:
+        h, w, _ = rgb.shape
+        raw = h * (3 * w + 1)
+        length = raw + 5 * ((raw + 65534) // 65535) + 63
+        if length > 0x7fffffff:
+            raise ValueError("image exceeds single IDAT limit")
+    size = 4 * ((length + 2) // 3)
     pool = _b64_pool(size)
     try:
         buf = pool.get_nowait()
@@ -171,7 +179,10 @@ def _encode_into_slot(fn, png, stash):
     except BaseException:
         pool.put_nowait(buf)
         raise
-    fn.b64(ctypes.addressof(ctypes.c_ubyte.from_buffer(png)), len(png), ctypes.addressof(owner))
+    if rgb is None:
+        fn.b64(ctypes.addressof(ctypes.c_ubyte.from_buffer(png)), length, ctypes.addressof(owner))
+    else:
+        fn(rgb.ctypes.data, w, h, ctypes.addressof(owner))
     view = memoryview(owner).cast("B").toreadonly()
     key = "__H3_RAW_" + uuid.uuid4().hex + "__"
     stash[key] = (view, view.release)
@@ -184,6 +195,11 @@ def encode_png(rgb):
         raise ValueError("expected a nonempty HWC uint8 RGB array")
     fn = _library() if rgb.flags.c_contiguous and os.getenv("H3_STORED_PNG", "1") == "1" else None
     h, w, _ = rgb.shape
+    stash = _raw_b64_stash.get()
+    if stash is not None and fn is not None and rgb.nbytes >= 1024 * 1024:
+        key = _encode_into_slot(fn, None, stash, rgb=rgb)
+        if key is not None:
+            return key, perf_counter()
     pool = _png_buffer(h, w) if fn is not None else None
     png = pool.get() if pool is not None else direct_png(rgb)
     try:
@@ -191,11 +207,6 @@ def encode_png(rgb):
             ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(png))
             fn.stored(rgb.ctypes.data, w, h, ptr)
         packed = perf_counter()
-        stash = _raw_b64_stash.get()
-        if stash is not None and fn is not None and len(png) >= 1024 * 1024:
-            key = _encode_into_slot(fn, png, stash)
-            if key is not None:
-                return key, packed
         as_string = getattr(pybase64, "b64encode_as_string", None)
         encoded = as_string(png) if as_string else pybase64.b64encode(png).decode("ascii")
         return encoded, packed
@@ -267,8 +278,9 @@ def install(pipeline, server):
         return
 
     if os.getenv("H3_STORED_PNG", "1") == "1" and _library() is not None:
-        _png_buffer(4096, 4096)
-        if os.getenv("H3_FAST_JSON") == "1":
+        if os.getenv("H3_FAST_JSON") != "1":
+            _png_buffer(4096, 4096)
+        else:
             raw = 4096 * (3 * 4096 + 1)
             size = raw + 5 * ((raw + 65534) // 65535) + 63
             _b64_pool(4 * ((size + 2) // 3))
@@ -357,8 +369,7 @@ def patch_wait(cls):
 
         cls.get_admission_wait_decision = extended
 
-    @wraps(native)
-    def end(self, decision, *, now, stable_since):
+    def should_end(self, decision, *, now, stable_since):
         if decision.deadline is None or decision.max_batch != 3:
             return native(self, decision, now=now, stable_since=stable_since)
         waiting = self.num_waiting_requests()
@@ -383,6 +394,15 @@ def patch_wait(cls):
             self._h3_last_full = False
             return True
         return False
+
+    from fast_json import note_admission
+
+    @wraps(native)
+    def end(self, decision, *, now, stable_since):
+        admitted = should_end(self, decision, now=now, stable_since=stable_since)
+        if admitted and self.num_waiting_requests() > 0:
+            note_admission(self)
+        return admitted
 
     end._h3 = True
     cls.should_end_admission_wait = end

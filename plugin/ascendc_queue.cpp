@@ -15,6 +15,7 @@ using Ptr = uint8_t*;
 using at_npu::native::OpCommand;
 extern "C" {
 int aiv();
+void peer_add_bf16(int, void*, Ptr, Ptr, Ptr, int);
 void pack(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int, int, int, float);
 void gate(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
 void gate_p2p(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, float, int, int, int);
@@ -84,6 +85,30 @@ static PyObject* queued_gate_p2p(PyObject*, PyObject* args) {
     OpCommand::RunOpApi("H3GateP2P", [cores, stream, p, rows, step, eps, gs, hs, ss]() -> int {
         gate_p2p(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9],
                  rows, step, eps, gs, hs, ss);
+        return 0;
+    });
+    Py_RETURN_NONE;
+}
+
+static PyObject* queued_peer_add_bf16(PyObject*, PyObject* args) {
+    int cores, numel;
+    PyObject* ts;
+    unsigned long long addr;
+    if (!PyArg_ParseTuple(args, "iOKi", &cores, &ts, &addr, &numel)) return nullptr;
+    const Args<2> a(ts);
+    if (cores <= 0 || !addr || numel <= 0 || numel % 16 ||
+        a.owners[0].device() != a.owners[1].device())
+        throw std::invalid_argument("invalid peer add launch");
+    for (const auto& tensor : a.owners) {
+        if (tensor.device().type() != c10::DeviceType::PrivateUse1 ||
+            tensor.scalar_type() != at::kBFloat16 || !tensor.is_contiguous() ||
+            tensor.numel() < numel)
+            throw std::invalid_argument("invalid BF16 peer add tensor");
+    }
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    const auto p = a.ptr;
+    OpCommand::RunOpApi("H3PeerAddBF16", [=]() -> int {
+        peer_add_bf16(cores, stream, p[0], reinterpret_cast<Ptr>(addr), p[1], numel);
         return 0;
     });
     Py_RETURN_NONE;
@@ -303,6 +328,7 @@ static PyMethodDef methods[] = {
     {"queued_pack", checked<queued_pack>, METH_VARARGS, nullptr},
     {"queued_gate", checked<queued_gate>, METH_VARARGS, nullptr},
     {"queued_gate_p2p", checked<queued_gate_p2p>, METH_VARARGS, nullptr},
+    {"queued_peer_add_bf16", checked<queued_peer_add_bf16>, METH_VARARGS, nullptr},
     {"queued_gate_p2p_peer", checked<queued_gate_p2p_peer>, METH_VARARGS, nullptr},
     {"queued_unpack", checked<queued_unpack>, METH_VARARGS, nullptr},
     {"can_access_peer", checked<can_access_peer>, METH_VARARGS, nullptr},
