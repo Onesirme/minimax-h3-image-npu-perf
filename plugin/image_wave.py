@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from step_fast import finish_wave
-from dual_die import TilesSent, ensure_layout, wave_p2p
+from dual_die import StitchedRGB, TilesSent, ensure_layout, post_owner, wave_p2p
 from vae_split import local_owner, local_tiles
 
 _layout = ContextVar("h3_wave_layout", default=None)
@@ -333,16 +333,25 @@ def _latent(rows, p, image):
 
 def decode(pipeline, rows, p, image, slot=0, side=None, held=None):
     latent = _latent(rows, p, image)
+    fast = (tuple(p["canvas"]) == (4096, 4096) == (p["width"], p["height"])
+            and os.getenv("H3_VAE_POST", "1") == "1")
+    token = post_owner.set(pipeline.vae if fast else None)
+    copy = _copy_rgb
     try:
         x = pipeline.vae.decode_latent(latent, group=pipeline._vae_group, use_cuda_graph=pipeline._vae_cuda_graph)
+    except StitchedRGB as done:
+        x, = done.args
+        copy = _copy_hwc
     except TilesSent:
         return None
+    finally:
+        post_owner.reset(token)
     if side is None:
-        return _copy_rgb(x, p, image, slot)
+        return copy(x, p, image, slot)
     held.append(x)
     side.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(side):
-        return _copy_rgb(x, p, image, slot)
+        return copy(x, p, image, slot)
 
 
 def _rgb(x, p, image):
@@ -354,7 +363,10 @@ def _rgb(x, p, image):
 
 
 def _copy_rgb(x, p, image, slot):
-    rgb = _rgb(x, p, image)
+    return _copy_hwc(_rgb(x, p, image), p, image, slot)
+
+
+def _copy_hwc(rgb, p, image, slot):
     if wave_p2p.get():
         return _pinned_rgb(rgb.shape, slot).copy_(rgb, non_blocking=True)
     return rgb.cpu()

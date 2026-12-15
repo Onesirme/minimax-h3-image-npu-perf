@@ -22,12 +22,16 @@ def _tile_grid(tiles):
             or first.dtype != torch.float32 or first.storage_offset() != 0):
         return False
     storage = first.untyped_storage().data_ptr()
+    # The stitch path packs all windows into one contiguous, disjoint grid.
+    packed = first.is_contiguous()
+    stride = (6144, 256, 256, 16, 1) if packed else (1572864, 65536, 65536, 256, 1)
     for index, tile in enumerate(tiles):
+        offset = index * 6144 if packed else (index // 21) * 12 * 256 + (index % 21) * 12
         if (not isinstance(tile, torch.Tensor) or tuple(tile.shape) != (1, 24, 1, 16, 16)
                 or tile.dtype != first.dtype or tile.device != first.device
-                or tile.stride() != (1572864, 65536, 65536, 256, 1)
+                or tile.stride() != stride
                 or tile.untyped_storage().data_ptr() != storage
-                or tile.storage_offset() != (index // 21) * 12 * 256 + (index % 21) * 12):
+                or tile.storage_offset() != offset):
             return False
     return True
 

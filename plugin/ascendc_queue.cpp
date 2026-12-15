@@ -421,4 +421,13 @@ static PyMethodDef methods[] = {
     {nullptr, nullptr, 0, nullptr}
 };
 static PyModuleDef mod = {PyModuleDef_HEAD_INIT, "_h3_ascendc_ext", nullptr, -1, methods};
-PyMODINIT_FUNC PyInit__h3_ascendc_ext() { return PyModule_Create(&mod); }
+PyMODINIT_FUNC PyInit__h3_ascendc_ext() {
+    PyObject* module = PyModule_Create(&mod);
+    if (!module) return nullptr;
+    // PeerHBMContext allocates one ready notify per chunk per ping-pong buffer.
+    if (PyModule_AddIntConstant(module, "PEER_MAX_CHUNKS", 20) < 0) {
+        Py_DECREF(module);
+        return nullptr;
+    }
+    return module;
+}

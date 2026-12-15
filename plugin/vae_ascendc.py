@@ -105,7 +105,10 @@ class VaeOps:
         self.lib = lib
         self.cores = cores
         self.cubes = cores // 2
+        self._ws = {}
         self.use_w1 = os.getenv("H3_VAE_W1_SWIGLU", "1") == "1"
+        # Set H3_VAE_W1_PRELOAD4=0 to restore the two-slot PingpongBias W1 kernel.
+        self.preload_w1 = os.getenv("H3_VAE_W1_PRELOAD4", "1") == "1"
         self._logged_w1 = False
 
         self.use_qkv = os.getenv("H3_VAE_QKV_PACK_FUSED", "1") == "1"
@@ -117,15 +120,31 @@ class VaeOps:
         self._logged_proj = set()
         self.tuned = self.cubes in (20, 24)
 
+    def _workspace(self, x, dtype):
+        # The decoder queues scratch consumers in order on its execution stream.
+        key = (x.device, dtype)
+        buf = self._ws.get(key)
+        if buf is None:
+            # Use the largest supported sequence for FA and four full tiles for GEMMs.
+            per_core = 3 * (2 * 272 * 272 + 261 * 64) if dtype == torch.float16 else 4 * 128 * 256
+            buf = x.new_empty((self.cubes, per_core), dtype=dtype)
+            self._ws[key] = buf
+        return buf
+
+    def _gemm_workspace(self, x, variant):
+        # Each dtype has two M sizes and twelve (direction, swizzle) pairs.
+        return self._workspace(x, torch.float32 if 16 <= variant < 40 else torch.bfloat16)
+
     @property
     def bnsd_out(self):
         return self.tuned and self.use_out
 
-    def proj_scale(self, a, packed, bias, x, scale):
+    def proj_scale(self, a, packed, bias, x, scale, variant=None):
         heads = a.ndim == 4
-        variant = 2 if heads else int(self.tuned and self.cubes == 20 and a.size(-1) == 4096)
+        if variant is None:
+            variant = 2 if heads else int(self.tuned and self.cubes == 20 and a.size(-1) == 4096)
         result = torch.empty_like(x)
-        scratch = x.new_empty((self.cubes, 2, 128, 256))
+        scratch = self._gemm_workspace(x, variant)
         self.lib.queued_proj_scale(self.cubes, (a, packed, bias, x, scale, result, scratch), variant)
         width = 1024 if heads else a.size(-1)
         if width not in self._logged_proj:
@@ -135,8 +154,10 @@ class VaeOps:
         return result
 
     def fa261(self, q, k, v):
-        pad = (q.size(2) + 15) // 16 * 16
-        scratch = q.new_empty((self.cubes, 3 * (2 * pad * pad + q.size(2) * 64)), dtype=torch.float16)
+        seq = q.size(2)
+        pad = (seq + 15) // 16 * 16
+        size = self.cubes * 3 * (2 * pad * pad + seq * 64)
+        scratch = self._workspace(q, torch.float16).view(-1)[:size]
         out = torch.empty_like(q)
         self.lib.queued_fa261(self.cubes, (q, k, v, out, scratch))
         if not self._logged_fa261:
@@ -153,7 +174,7 @@ class VaeOps:
         if variant is None:
             variant = 3 if self.tuned else 0
         out = tuple(x.new_empty((x.size(0), 16, x.size(1), 64)) for _ in range(3))
-        scratch = x.new_empty((self.cubes, 2, 128, 128))
+        scratch = self._gemm_workspace(x, variant)
         self.lib.queued_qkv(self.cubes, (x, packed, bias, cos, sin, *out, scratch), variant)
         if not self._logged_qkv:
             print(f"[H3] VAE AscendC QKV+Pack active (aic={self.cubes})", flush=True)
@@ -162,9 +183,10 @@ class VaeOps:
 
     def w1_swiglu(self, x, packed, bias, variant=None):
         if variant is None:
-            variant = 4 if self.tuned else 0
+            # Variant 40 uses four BF16 slots, M=128, swizzle 1 and direction 0.
+            variant = (40 if self.preload_w1 else 4) if self.tuned else 0
         result = x.new_empty((*x.shape[:-1], 4096))
-        scratch = x.new_empty((self.cubes, 2, 128, 256))
+        scratch = self._gemm_workspace(x, variant)
         self.lib.queued_w1(self.cubes, (x, packed, bias, result, scratch), variant)
         if not self._logged_w1:
             print(f"[H3] VAE AscendC W1+SwiGLU active (aic={self.cubes})", flush=True)

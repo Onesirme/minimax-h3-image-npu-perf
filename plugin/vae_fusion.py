@@ -1,7 +1,7 @@
 """Instance-local MiniMax H3 ViT decoder fusion for BF16 inference on Ascend."""
 import os
 from contextvars import ContextVar
-from functools import wraps
+from functools import cache, wraps
 
 import torch
 import torch.nn.functional as F
@@ -361,6 +361,8 @@ def install_vae_fusion(vae):
                            packed_w2=projections.get(block.ff.w2))
         handle.remove()
         module._h3_fusion_ready = True
+        if ops is not None and hasattr(ops.lib, "queued_stitch"):
+            module._h3_stitch_ops = ops
         status = f"active (cores={ops.cores})" if ops is not None else "inactive"
         print(f"[H3] VAE AscendC VaeOps {status}", flush=True)
         mode = "full batch" if _batches() == _FULL_BATCHES else "split8 QKV/attn out/FF w2"
@@ -368,6 +370,95 @@ def install_vae_fusion(vae):
 
     if _batches() == _FULL_BATCHES and "forward" not in decoder.__dict__:
         _install_tail_padding(decoder)
+        _install_stitch(vae)
     handle = decoder.register_forward_pre_hook(prepare)
     decoder._h3_fusion_prepare = prepare
     decoder._h3_vae_fusion = True
+
+
+@cache
+def _stitch_weights(device, dtype):
+    ramp = torch.arange(64, device=device, dtype=dtype) / 64
+    return torch.cat((1 - ramp, ramp))
+
+
+def _pack_stitch_tiles(tiles):
+    if len(tiles) == 441:
+        first = tiles[0]
+        shape = (1, 3, 1, 256, 256)
+        if first.shape == shape and first.is_contiguous() and first.storage_offset() == 0:
+            stride = first.numel()
+            storage = first.untyped_storage().data_ptr()
+            if all(tile.shape == shape and tile.is_contiguous()
+                   and tile.device == first.device and tile.dtype == first.dtype
+                   and tile.untyped_storage().data_ptr() == storage
+                   and tile.storage_offset() == i * stride
+                   for i, tile in enumerate(tiles)):
+                return first.as_strided((441, *shape), (stride, *first.stride()))
+    return torch.stack(tiles)
+
+
+def _stitch_tile_grid(x):
+    # Pack overlapping windows once so each tile has independent pixels.
+    grid = x.unfold(3, 16, 12).unfold(4, 16, 12).permute(3, 4, 0, 1, 2, 5, 6)
+    return grid.contiguous().view(441, 1, 24, 1, 16, 16).unbind(0)
+
+
+def _stitch441(ops, tiles):
+    packed = _pack_stitch_tiles(tiles)
+    weights = _stitch_weights(packed.device, packed.dtype)
+    image = packed.new_empty((1, 3, 1, 4096, 4096))
+    ops.lib.queued_stitch(ops.cores, (packed, weights, image))
+    return image
+
+
+@cache
+def _rgb_offsets(device):
+    # Byte offsets for Gather over three planar groups of 4 x 256 pixels.
+    i = torch.arange(3072, dtype=torch.int32)
+    return ((i % 3 * 1024 + i // 3) * 4).to(device)
+
+
+def _stitch_rgb(ops, tiles):
+    packed = _pack_stitch_tiles(tiles)
+    weights = _stitch_weights(packed.device, packed.dtype)
+    rgb = packed.new_empty((1, 4096, 4096, 3), dtype=torch.uint8)
+    ops.lib.queued_stitch_rgb_u8(ops.cores, (packed, weights, _rgb_offsets(packed.device), rgb))
+    return rgb
+
+
+def _install_stitch(vae):
+    """Specialize only this VAE's 21x21 decode. Keep the installed TP2 transport."""
+    if (type(vae).__name__ != "MiniMaxH3ImageVAE" or "_tiled" in vae.__dict__
+            or os.getenv("H3_VAE_STITCH", "1") != "1"):
+        return
+    native = vae._tiled
+    source = native.__globals__
+    if source.get("MINIMAX_H3_IMAGE_VAE_RATIO") != 16:
+        return
+
+    @wraps(native)
+    def tiled(x, fn, *, latent_in, group=None):
+        ops = getattr(vae.decoder, "_h3_stitch_ops", None)
+        if (not latent_in or ops is None or not torch.is_inference_mode_enabled()
+                or x.shape != (1, 24, 1, 256, 256) or x.device.type != "npu"
+                or x.dtype != torch.float32 or not x.is_contiguous()
+                or vae.tile_size != 256 or vae.tile_overlap_min != 64
+                or fn != vae._decode_tile or not torch.is_autocast_enabled("npu")
+                or torch.get_autocast_dtype("npu") != torch.bfloat16):
+            return native(x, fn, latent_in=latent_in, group=group)
+        # 192 pixels per step, with a final full 256-pixel tile in each axis.
+        tiles = _stitch_tile_grid(x)
+        outputs = source["_run_tiles"](tiles, fn, group)
+        if all(t.shape == (1, 3, 1, 256, 256) and t.dtype == torch.float32
+               and t.device == x.device for t in outputs) and len(outputs) == 441:
+            from dual_die import StitchedRGB, post_owner
+            if (post_owner.get() is vae and hasattr(ops.lib, "queued_stitch_rgb_u8")
+                    and source.get("_IMAGENET_STD") == (0.229, 0.224, 0.225)
+                    and source.get("_IMAGENET_MEAN") == (0.485, 0.456, 0.406)):
+                raise StitchedRGB(_stitch_rgb(ops, outputs))
+            return _stitch441(ops, outputs)
+        rows = [outputs[i:i + 21] for i in range(0, 441, 21)]
+        return source["_assemble_tiles"](rows, [64] * 20, [64] * 20)
+
+    vae._tiled = tiled

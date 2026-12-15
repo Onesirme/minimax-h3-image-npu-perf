@@ -9,7 +9,7 @@ import torch.distributed as dist
 
 import pad256
 
-_PEER_MAX_CHUNKS = 16
+_PEER_MAX_CHUNKS = 20
 _PEER_COLS = 5376
 
 
@@ -65,27 +65,28 @@ def peer_hbm_slices(n, chunks, taper=False):
 
 
 def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
-    """Return (slices, av_mid, av_tail) tuned across B=1/2/3 & safe on both 48-AIV 9382 and 40-AIV 9362."""
+    """Select chunks, overlap cores and tail cores for the active AIV quota."""
     full_aiv = max(1, int(full_aiv))
+    batch = 3 if n > 35000 else 2 if n > 20000 else 1
+    limited = full_aiv <= 40
     if is_fc2:
-        if n > 35000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B3_FC2", "16"))
-        elif n > 20000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_FC2", "14"))
-        else:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B1_FC2", "6"))
-        av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_FC2_AIV", "8"))))
-        taper = os.getenv("H3_PEER_FC2_TAPER", "0") == "1"
+        op = "FC2"
+        mid = 8
+        tapered = limited and batch == 2
+        chunks = 18 if tapered else (6, 10, 16)[batch - 1]
     else:
-        if n > 35000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B3_OUT", "16"))
-        elif n > 20000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_OUT", "16"))
-        else:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B1_OUT", "8"))
-        av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_OUT_AIV", "16"))))
-        taper = os.getenv("H3_PEER_OUT_TAPER", "1") == "1"
-    return peer_hbm_slices(n, chunks, taper=taper), av_mid, full_aiv
+        op = "OUT"
+        wide_b2 = batch == 2 and not limited
+        mid = 20 if wide_b2 else 16
+        tapered = not wide_b2
+        chunks = 8 if batch == 1 else 14 if wide_b2 else 16
+
+    chunks = int(os.getenv(f"H3_PEER_CHUNKS_B{batch}_{op}", str(chunks)))
+    mid = int(os.getenv(f"H3_PEER_{op}_AIV", str(mid)))
+    taper = os.getenv(f"H3_PEER_{op}_TAPER", "1" if tapered else "0")
+    if batch == 2:
+        taper = os.getenv(f"H3_PEER_TAPER_{op}", taper)
+    return peer_hbm_slices(n, chunks, taper=taper == "1"), max(1, min(full_aiv, mid)), full_aiv
 
 
 class PeerHBMContext:
@@ -176,7 +177,7 @@ class PeerHBMContext:
             if lib is not None and all(hasattr(lib, fn) for fn in req):
                 my_dev = int(torch.npu.current_device())
                 full_aiv = ascendc_runtime.aiv_count(my_dev)
-                ok1 = full_aiv > 0
+                ok1 = full_aiv > 0 and lib.PEER_MAX_CHUNKS == _PEER_MAX_CHUNKS
         except Exception:
             ok1 = False
         g1 = [None, None]

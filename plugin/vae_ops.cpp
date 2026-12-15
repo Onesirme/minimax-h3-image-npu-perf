@@ -235,3 +235,163 @@ extern "C" __global__ __aicore__ void H3VaeRmsOnly(GM_ADDR x, GM_ADDR w, GM_ADDR
 extern "C" void vae_rms_only(int n, void* stream, Ptr x, Ptr w, Ptr z, int rows) {
     H3VaeRmsOnly<<<n, nullptr, stream>>>(x, w, z, rows);
 }
+
+// The decoder casts projected pixels back to the FP32 LayerNorm output dtype.
+// Each task writes 16 rows of one channel directly into the final 4K image.
+extern "C" __global__ __aicore__ void H3VaeStitch441(GM_ADDR tiles, GM_ADDR ramp, GM_ADDR image) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GlobalTensor<float> X, W, Y;
+    X.SetGlobalBuffer((__gm__ float*)tiles);
+    W.SetGlobalBuffer((__gm__ float*)ramp);
+    Y.SetGlobalBuffer((__gm__ float*)image);
+    constexpr int R = 16, L = R * 256, S = R * 64;
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> in;
+    TQue<QuePosition::VECOUT, 2> out;
+    TBuf<QuePosition::VECCALC> work;
+    pipe.InitBuffer(in, 2, (2 * L + S + 128) * sizeof(float));
+    pipe.InitBuffer(out, 2, L * sizeof(float));
+    pipe.InitBuffer(work, (L + S) * sizeof(float));
+    auto a = work.Get<float>(), b = a[L];
+    for (int job = GetBlockIdx(); job < 3 * 21 * (4096 / R); job += GetBlockNum()) {
+        int y = (job % (4096 / R)) * R, col = job / (4096 / R) % 21;
+        int ch = job / (4096 / R) / 21;
+        int row = y < 3840 ? y / 192 : 20;
+        int dy = y - row * 192, width = col == 20 ? 256 : 192;
+        int src = ((row * 21 + col) * 3 + ch) * 65536 + dy * 256;
+        bool top = row > 0 && dy < 64;
+        auto input = in.AllocTensor<float>();
+        DataCopy(input, X[src], L);
+        if (top) DataCopy(input[L], X[src - 21 * 3 * 65536 + 192 * 256], L);
+        if (col) {
+            DataCopy(input[2 * L], X[src - 3 * 65536 + 192], DataCopyParams{R, 8, 24, 0});
+            DataCopy(input[2 * L + S], W, 128);
+        }
+        in.EnQue(input);
+        auto x = in.DeQue<float>();
+        auto z = out.AllocTensor<float>();
+        if (top) {
+            for (int i = 0; i < R; ++i) {
+                float t = (dy + i) * (1.f / 64);
+                Muls(a[i * 256], x[L + i * 256], 1.f - t, 256);
+                Muls(z[i * 256], x[i * 256], t, 256);
+            }
+            Add(z, a, z, L);
+        } else {
+            Muls(z, x, 1.f, L);
+        }
+        // At intersections the left operand is the original, unblended tile.
+        if (col) {
+            auto w = x[2 * L + S];
+            Mul(a, x[2 * L], w, 64, R, BinaryRepeatParams{1, 1, 1, 8, 8, 0});
+            Mul(b, z, w[64], 64, R, BinaryRepeatParams{1, 1, 1, 8, 32, 0});
+            Add(z, a, b, 64, R, BinaryRepeatParams{1, 1, 1, 32, 8, 8});
+        }
+        in.FreeTensor(x);
+        out.EnQue(z);
+        auto result = out.DeQue<float>();
+        DataCopy(Y[(ch * 4096 + y) * 4096 + col * 192], result,
+                 DataCopyParams{R, uint16_t(width / 8), uint16_t((256 - width) / 8),
+                                uint16_t((4096 - width) / 8)});
+        out.FreeTensor(result);
+    }
+}
+
+extern "C" void vae_stitch(int n, void* stream, Ptr x, Ptr w, Ptr y) {
+    H3VaeStitch441<<<n, nullptr, stream>>>(x, w, y);
+}
+
+// Write final PNG bytes only for the full-resolution image-wave path.
+// The first 128 floats are the same two ramps as H3VaeStitch441.
+extern "C" __global__ __aicore__ void H3VaeStitchRgb(GM_ADDR tiles, GM_ADDR ramp,
+                                                      GM_ADDR offsets, GM_ADDR image) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int R = 4, L = R * 256, S = R * 64, C = 3 * L;
+    GlobalTensor<float> X, W;
+    GlobalTensor<uint32_t> I;
+    GlobalTensor<uint8_t> Y;
+    X.SetGlobalBuffer((__gm__ float*)tiles);
+    W.SetGlobalBuffer((__gm__ float*)ramp);
+    I.SetGlobalBuffer((__gm__ uint32_t*)offsets);
+    Y.SetGlobalBuffer((__gm__ uint8_t*)image);
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> in;
+    TQue<QuePosition::VECIN, 1> index;
+    TQue<QuePosition::VECOUT, 2> out;
+    TBuf<QuePosition::VECCALC> work;
+    pipe.InitBuffer(index, 1, C * sizeof(uint32_t));
+    pipe.InitBuffer(in, 2, (2 * C + 3 * S + 128) * sizeof(float));
+    pipe.InitBuffer(out, 2, C);
+    pipe.InitBuffer(work, 3 * C * sizeof(float));
+    auto ids = index.AllocTensor<uint32_t>();
+    DataCopy(ids, I, C);
+    index.EnQue(ids);
+    auto lookup = index.DeQue<uint32_t>();
+    auto z = work.Get<float>(), a = z[C], b = z[2 * C];
+    for (int job = GetBlockIdx(); job < 21 * (4096 / R); job += GetBlockNum()) {
+        int y = (job % (4096 / R)) * R, col = job / (4096 / R);
+        int row = y < 3840 ? y / 192 : 20;
+        int dy = y - row * 192, width = col == 20 ? 256 : 192;
+        int src = (row * 21 + col) * 3 * 65536 + dy * 256;
+        bool top = row > 0 && dy < 64;
+        auto input = in.AllocTensor<float>();
+        DataCopyParams planes{3, L / 8, (65536 - L) / 8, 0};
+        DataCopy(input, X[src], planes);
+        if (top) DataCopy(input[C], X[src - 21 * 3 * 65536 + 192 * 256], planes);
+        if (col) {
+            for (int ch = 0; ch < 3; ++ch)
+                DataCopy(input[2 * C + ch * S], X[src + (ch - 3) * 65536 + 192],
+                         DataCopyParams{R, 8, 24, 0});
+            DataCopy(input[2 * C + 3 * S], W, 128);
+        }
+        in.EnQue(input);
+        auto x = in.DeQue<float>();
+        if (top) {
+            for (int i = 0; i < 3 * R; ++i) {
+                float t = (dy + i % R) * (1.f / 64);
+                Muls(a[i * 256], x[C + i * 256], 1.f - t, 256);
+                Muls(z[i * 256], x[i * 256], t, 256);
+            }
+            Add(z, a, z, C);
+        } else {
+            Muls(z, x, 1.f, C);
+        }
+        if (col) {
+            auto w = x[2 * C + 3 * S];
+            Mul(a, x[2 * C], w, 64, 3 * R, BinaryRepeatParams{1, 1, 1, 8, 8, 0});
+            Mul(b, z, w[64], 64, 3 * R, BinaryRepeatParams{1, 1, 1, 8, 32, 0});
+            Add(z, a, b, 64, 3 * R, BinaryRepeatParams{1, 1, 1, 32, 8, 8});
+        }
+        in.FreeTensor(x);
+        // Keep multiply and add separate, as in decode_latent.
+        Muls(a, z, 0.229f, L);
+        Muls(a[L], z[L], 0.224f, L);
+        Muls(a[2 * L], z[2 * L], 0.225f, L);
+        Adds(z, a, 0.485f, L);
+        Adds(z[L], a[L], 0.456f, L);
+        Adds(z[2 * L], a[2 * L], 0.406f, L);
+        Maxs(z, z, 0.f, C);
+        Mins(z, z, 1.f, C);
+        Muls(z, z, 255.f, C);
+        Gather(a, z, lookup, 0, C);
+        // Truncate in FP32 before the exact integer conversion to PNG bytes.
+        auto ints = b.ReinterpretCast<int32_t>();
+        Cast(ints, a, RoundMode::CAST_TRUNC, C);
+        Cast(z, ints, RoundMode::CAST_NONE, C);
+        auto h = a.ReinterpretCast<half>();
+        Cast(h, z, RoundMode::CAST_RINT, C);
+        auto bytes = out.AllocTensor<uint8_t>();
+        Cast(bytes, h, RoundMode::CAST_NONE, C);
+        out.EnQue(bytes);
+        auto result = out.DeQue<uint8_t>();
+        DataCopy(Y[(y * 4096 + col * 192) * 3], result,
+                 DataCopyParams{R, uint16_t(width * 3 / 32), uint16_t((256 - width) * 3 / 32),
+                                uint16_t((4096 - width) * 3 / 32)});
+        out.FreeTensor(result);
+    }
+    index.FreeTensor(lookup);
+}
+
+extern "C" void vae_stitch_rgb(int n, void* stream, Ptr x, Ptr w, Ptr ids, Ptr y) {
+    H3VaeStitchRgb<<<n, nullptr, stream>>>(x, w, ids, y);
+}

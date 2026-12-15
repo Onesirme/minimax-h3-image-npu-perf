@@ -63,6 +63,23 @@ def load(build=False):
             return tail(tensors, rows, cores)
 
         module.fc1_tail = fc1_tail
+
+        # Legacy direct callers can still supply two slots. Keep any replacement
+        # alive on the original tile across asynchronous queue submissions.
+        launch = module.strassen_fc1
+
+        def strassen_fc1(tensors, *args):
+            tile = tensors[5]
+            cores = args[7] if len(args) > 7 and args[7] > 0 else module.cores()
+            if tile.numel() < cores * 4 * 128 * 256:
+                scratch = getattr(tile, '_h3_qkv_tile4', None)
+                if scratch is None or scratch.size(0) < cores:
+                    scratch = tile.new_empty((cores, 4, 128, 256))
+                    tile._h3_qkv_tile4 = scratch
+                tensors = (*tensors[:5], scratch, tensors[6])
+            return launch(tensors, *args)
+
+        module.strassen_fc1 = strassen_fc1
         _lib = module
         return module
     except (ImportError, OSError, subprocess.SubprocessError) as error:
@@ -120,7 +137,7 @@ def _get_strassen_ws(device, dtype, cores, need_hm):
         ws = dict(
             ws_b=torch.empty((4, 168, 448, 16, 16), dtype=dtype, device=device),
             ws_a=torch.empty((4, cap_hm, 2688), dtype=dtype, device=device),
-            ws_tile=torch.empty((cores, 2, 128, 256), dtype=dtype, device=device),
+            ws_tile=torch.empty((cores, 4, 128, 256), dtype=dtype, device=device),
             c_save=torch.empty((cores, 2, 64, 256), dtype=dtype, device=device),
             cap_hm=cap_hm,
         )

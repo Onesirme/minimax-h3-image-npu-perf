@@ -11,11 +11,14 @@ import tp_overlap
 class PeerHBMPlanTests(unittest.TestCase):
     def test_plan_b1_b2_b3_on_48_and_40_aiv(self):
         for full_aiv in (48, 40):
+            # Uniform OUT requests 14 chunks on 48 AIV, yielding 13 aligned slices.
+            b2_out = (16, 16) if full_aiv == 40 else (13, 20)
+            b2_fc2 = 18 if full_aiv == 40 else 10
             for n, is_fc2, exp_chunks, exp_mid in (
                 (49584, False, 16, 16),
                 (49584, True, 15, 8),
-                (33056, False, 16, 16),
-                (33056, True, 13, 8),  # 14 requested, 13 slices after 256-row alignment
+                (33056, False, *b2_out),
+                (33056, True, b2_fc2, 8),
                 (16528, False, 8, 16),
                 (16528, True, 6, 8),
             ):
@@ -59,8 +62,10 @@ class PeerHBMPlanTests(unittest.TestCase):
         main, side = FakeStream(), FakeStream()
         loc_bufs = [torch.zeros(49920, 5376, dtype=torch.bfloat16) for _ in range(2)]
         peer_ptrs = [0x10000000, 0x20000000]
-        my_ready = [[100 + b * 20 + c for c in range(16)] for b in range(2)]
-        peer_ready = [[200 + b * 20 + c for c in range(16)] for b in range(2)]
+        slots = tp_overlap._PEER_MAX_CHUNKS
+        self.assertEqual(slots, 20)
+        my_ready = [[100 + b * slots + c for c in range(slots)] for b in range(2)]
+        peer_ready = [[200 + b * slots + c for c in range(slots)] for b in range(2)]
         my_done = [300, 301]
         peer_done = [400, 401]
 
@@ -76,6 +81,7 @@ class PeerHBMPlanTests(unittest.TestCase):
                 (33056, 3584, 16, 0, True),   # call 2 -> b=0, reuse (MUST wait my_done[0])
                 (16528, 7168, 6, 1, True),    # call 3 -> b=1, reuse (MUST wait my_done[1])
                 (49584, 3584, 16, 0, True),   # call 4 -> b=0, reuse (MUST wait my_done[0])
+                (33056, 7168, 18, 1, True),   # tapered B2 FC2 uses slots 16 and 17
             ]
             for n, k, exp_ch, exp_b, exp_wait_done in seq:
                 lib.reset_mock()
