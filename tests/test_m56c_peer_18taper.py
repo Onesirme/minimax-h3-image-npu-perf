@@ -25,11 +25,12 @@ def test_peer_defaults(quota):
     plans = {
         16528: ((8, 16, True), (6, 8, False)),
         33056: ((16, 16, True), (18, 8, True)) if quota == 40 else ((14, 20, False), (10, 8, False)),
-        49584: ((16, 16, True), (16, 8, False)),
+        49584: ((16, 16, False), (20, 8, True) if quota == 40 else (10, 10, True)),
     }
     for rows, pair in plans.items():
         for fc2, (chunks, mid, taper) in enumerate(pair):
-            slices = tp.peer_hbm_slices(rows, chunks, taper)
+            weights = (10, 18, 24, 24, 16, 8) if rows == 49584 and fc2 and quota == 40 else (10, 18, 24, 22, 16, 10)
+            slices = tp.peer_hbm_slices(rows, chunks, taper, weights=weights)
             assert tp.peer_hbm_plan(rows, bool(fc2), quota) == (slices, mid, quota)
 
 
@@ -40,7 +41,7 @@ def test_tapered_peer_bits(monkeypatch, quota, rows):
     monkeypatch.setenv(f"H3_PEER_CHUNKS_B{batch}_FC2", "18")
     monkeypatch.setenv("H3_PEER_FC2_TAPER", "1")
     slices, mid, tail = tp.peer_hbm_plan(rows, True, quota)
-    assert len(slices) == 18 and (mid, tail) == (8, quota)
+    assert len(slices) == 18 and (mid, tail) == (10 if batch == 3 and quota == 48 else 8, quota)
     assert all(s.start % 256 == 0 and s.stop > s.start for s in slices)
     assert slices[0].start == 0 and slices[-1].stop == rows
     assert all(a.stop == b.start for a, b in zip(slices, slices[1:]))
@@ -68,18 +69,22 @@ def test_notify_bounds_and_overrides(monkeypatch, op):
 
 
 def test_tp2_peer_bits():
+    _run_tp2_peer_bits(batch=2)
+
+
+def _run_tp2_peer_bits(batch):
     if os.getenv("H3_TEST_4K") != "1":
         import unittest
         raise unittest.SkipTest("requires both devices and prebuilt extensions")
     for cores in (20, 24):
         subprocess.run(
             [sys.executable, "-m", "torch.distributed.run", "--standalone",
-             "--nproc_per_node=2", __file__, str(cores)], check=True,
+             "--nproc_per_node=2", __file__, str(cores), str(batch)], check=True,
             env={**os.environ, "H3_CATLASS_FC1_SWIGLU": "1", "H3_CATLASS_OUT_FC2": "1"},
         )
 
 
-def _check_rank(cores):
+def _check_rank(cores, batch=2):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
 
@@ -91,7 +96,7 @@ def _check_rank(cores):
     torch.set_grad_enabled(False)
     torch.manual_seed(56 + rank)
     dist.init_process_group("gloo")
-    rows = 33056
+    rows = 16528 * batch
     ctx = tp.PeerHBMContext.try_create(dist.group.WORLD, max_rows=rows)
     assert ctx is not None and ctx.full_aiv == 2 * cores
     assert len(ctx.evs) == ctx.lib.PEER_MAX_CHUNKS == 20
@@ -101,10 +106,10 @@ def _check_rank(cores):
     def bf(*shape):
         return torch.randn(shape, device="npu", dtype=torch.bfloat16).mul_(0.125)
 
-    table = bf(2, 5376)
+    table = bf(batch, 5376)
     idx = torch.arange(rows, device="npu", dtype=torch.int64) // 16528
     args = (bf(rows, 5376), table, bf(5376), table, table, idx, 1e-6)
-    for op, width, count, mid, taper in (("OUT", 3584, 16, 16, 1), ("FC2", 7168, 14, 8, 0)):
+    for op, width, count, mid, taper in (("OUT", 3584, 16, 16, 1), ("FC2", 7168, 14 if batch == 2 else 16, 8, 0)):
         layer = SimpleNamespace(weight=bf(5376, width), bias=None)
         assert catlass_fc1.install_mm(layer)
         x = bf(rows, width)
@@ -112,11 +117,11 @@ def _check_rank(cores):
         def project():
             return tp.project_gated_peer(x, layer.weight, args, side, ctx, mm_fn=layer._h3_m25_mm)
 
-        with patch.dict(os.environ, {f"H3_PEER_CHUNKS_B2_{op}": str(count),
+        with patch.dict(os.environ, {f"H3_PEER_CHUNKS_B{batch}_{op}": str(count),
                                      f"H3_PEER_{op}_AIV": str(mid), f"H3_PEER_{op}_TAPER": str(taper)}):
             ref = project()
         overrides = [{}]
-        if op == "FC2" and cores == 24:
+        if batch == 2 and op == "FC2" and cores == 24:
             overrides.append({"H3_PEER_CHUNKS_B2_FC2": "18", "H3_PEER_TAPER_FC2": "1"})
         for override in overrides:
             with patch.dict(os.environ, override):
@@ -133,4 +138,4 @@ def _check_rank(cores):
 
 
 if __name__ == "__main__":
-    _check_rank(int(sys.argv[1]))
+    _check_rank(int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 2)

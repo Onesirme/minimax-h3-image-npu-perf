@@ -10,6 +10,8 @@ ZERO cross-request caching. 100% pure BF16/FP32 bit-exact.
 """
 from functools import wraps
 import os
+
+import numpy as np
 import torch
 
 
@@ -21,21 +23,24 @@ def _pos_tensor(info):
 
 def _contiguous_spans(pos_cpu):
     """Return list of (dst_start, dst_end, src_start, src_end) for strictly increasing runs."""
-    vals = pos_cpu.reshape(-1).tolist()
-    if not vals:
+    flat = pos_cpu.reshape(-1)
+    if not flat.numel():
         return []
+    # Python performs scalar floating-point arithmetic in double precision.
+    if flat.is_floating_point():
+        flat = flat.double()
+    vals = flat.detach().resolve_neg().numpy()
+    adjacent = vals[1:] == vals[:-1] + 1
+    if vals.dtype.kind in "iu":
+        # A wrapped integer maximum cannot start a consecutive pair.
+        adjacent &= vals[1:] > vals[:-1]
+    ends = (np.flatnonzero(~adjacent) + 1).tolist()
+    ends.append(len(vals))
     spans = []
-    ds = prev = vals[0]
-    ss = 0
-    for i in range(1, len(vals)):
-        v = vals[i]
-        if v == prev + 1:
-            prev = v
-        else:
-            spans.append((ds, prev + 1, ss, i))
-            ds = prev = v
-            ss = i
-    spans.append((ds, prev + 1, ss, len(vals)))
+    start = 0
+    for end in ends:
+        spans.append((vals[start].item(), vals[end - 1].item() + 1, start, end))
+        start = end
     return spans
 
 

@@ -52,11 +52,22 @@ class _Framed(Response):
         try:
             await send({"type": "http.response.start", "status": self.status_code,
                         "headers": self.raw_headers})
+            try:
+                limit = int(os.getenv("H3_FAST_JSON_CHUNK_BYTES", "4194304"))
+            except ValueError:
+                limit = 0
             for i, part in enumerate(self.parts):
-                # Keep the transport's export separate from the builder's lease.
-                await send({"type": "http.response.body",
-                            "body": part[:] if isinstance(part, memoryview) else part,
-                            "more_body": i + 1 < len(self.parts)})
+                more = i + 1 < len(self.parts)
+                # The transport can retain a child view after send returns.
+                if isinstance(part, memoryview) and 0 < limit < len(part):
+                    for start in range(0, len(part), limit):
+                        end = start + limit
+                        await send({"type": "http.response.body", "body": part[start:end],
+                                    "more_body": more or end < len(part)})
+                else:
+                    await send({"type": "http.response.body",
+                                "body": part[:] if isinstance(part, memoryview) else part,
+                                "more_body": more})
         finally:
             self.close()
         if self.background is not None:

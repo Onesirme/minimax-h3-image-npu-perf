@@ -97,8 +97,8 @@ def test_lossless_4k_framed_response(monkeypatch):
 
     asyncio.run(response({"type": "http"}, None, send))
     assert not stash and sum(map(len, parts)) == int(response.headers["content-length"])
-    assert parts[0] == b'{"data":[{"b64_json":"' and parts[2] == b'"}]}'
-    data = base64.b64decode(parts[1], validate=True)
+    assert parts[0] == b'{"data":[{"b64_json":"' and parts[-1] == b'"}]}'
+    data = base64.b64decode(b"".join(parts[1:-1]), validate=True)
     assert len(data) == 50339652
     with Image.open(io.BytesIO(data)) as im:
         im.verify()

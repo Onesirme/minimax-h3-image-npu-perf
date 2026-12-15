@@ -282,7 +282,11 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                 uint32_t mL1Actual = (mL1Idx < mL1Loop - 1U) ? L1TileShape::M : (rowNum - mL1Idx * L1TileShape::M);
                 l0CPingPongFlag = pingPongState->l0CPingPongFlag;
                 pingPongState->l0CPingPongFlag = 1U - pingPongState->l0CPingPongFlag;
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                // Match ContQK at the call boundary, including one-tile tails.
+                const uint32_t tile = nL1Idx * mL1Loop + mL1Idx;
+                if (!ENABLE_UNIT_FLAG_ || tile < STAGES) {
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                }
                 for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; kL1Idx++) {
                     uint32_t kL1Actual = (kL1Idx < kL1Loop - 1U) ? l1KDynamic : (stackSeqTile - kL1Idx * l1KDynamic);
                     l1PPingPongFlag = pingPongState->l1PingPongFlag;
@@ -335,19 +339,26 @@ struct BlockMmad<MmadAtlasA2FAIPVT<PAGED_CACHE_FLAG_, ENABLE_UNIT_FLAG_>, L1Tile
                         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0ABPingPongFlag);
                         bool initMmad = (kL1Idx == 0U) && (kL0Idx == 0U);
                         uint32_t mL0Align = (mL1Actual + BLOCK_SIZE - 1U) / BLOCK_SIZE * BLOCK_SIZE;
+                        const bool lastK = kL1Idx + 1U == kL1Loop && kL0Idx + 1U == kL0Loop;
+                        const uint8_t unitFlag = ENABLE_UNIT_FLAG_ ? (lastK ? 0b11 : 0b10) : 0;
                         tileMmad(l0CTensor[l0CPingPongFlag], l0ATensor[l0ABPingPongFlag], l0BTensor[l0ABPingPongFlag],
-                                 mL0Align, nL1Actual, kL0Actual, initMmad);
+                                 mL0Align, nL1Actual, kL0Actual, initMmad, unitFlag);
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag);
                         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0ABPingPongFlag + 2U);
                     }
                 }
-                AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
-                AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                if constexpr (!ENABLE_UNIT_FLAG_) {
+                    AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CPingPongFlag);
+                }
                 MatrixCoord gmCTileCoord{mL1Idx * L0TileShape::M, L0TileShape::N * nL1Idx};
                 LayoutC layoutCTile = layoutC.GetTileLayout(MakeCoord(mL1Actual, nL1Actual));
                 auto layoutInL0C = LayoutCInL0::MakeLayoutInL0C(MakeCoord(mL1Actual, nL1Actual));
-                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile, layoutInL0C);
-                AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                copyL0CToGm(gC[layoutC.GetOffset(gmCTileCoord)], l0CTensor[l0CPingPongFlag], layoutCTile,
+                            layoutInL0C, ENABLE_UNIT_FLAG_ ? 0b11 : 0);
+                if (!ENABLE_UNIT_FLAG_ || tile + STAGES >= nL1Loop * mL1Loop) {
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CPingPongFlag);
+                }
             }
         }
         if (appendDoCopyback) {

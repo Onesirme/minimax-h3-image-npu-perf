@@ -15,8 +15,8 @@ class PeerHBMPlanTests(unittest.TestCase):
             b2_out = (16, 16) if full_aiv == 40 else (13, 20)
             b2_fc2 = 18 if full_aiv == 40 else 10
             for n, is_fc2, exp_chunks, exp_mid in (
-                (49584, False, 16, 16),
-                (49584, True, 15, 8),
+                (49584, False, 15, 16),
+                (49584, True, 20 if full_aiv == 40 else 10, 8 if full_aiv == 40 else 10),
                 (33056, False, *b2_out),
                 (33056, True, b2_fc2, 8),
                 (16528, False, 8, 16),
@@ -76,11 +76,11 @@ class PeerHBMPlanTests(unittest.TestCase):
                 my_done, peer_done, full_aiv=40, max_rows=49920,
             )
             seq = [
-                (49584, 3584, 16, 0, False),  # call 0 -> b=0, first use (no my_done wait)
-                (49584, 7168, 15, 1, False),  # call 1 -> b=1, first use (no my_done wait)
+                (49584, 3584, 15, 0, False),  # call 0 -> b=0, first use (no my_done wait)
+                (49584, 7168, 20, 1, False),  # call 1 -> b=1, first use (no my_done wait)
                 (33056, 3584, 16, 0, True),   # call 2 -> b=0, reuse (MUST wait my_done[0])
                 (16528, 7168, 6, 1, True),    # call 3 -> b=1, reuse (MUST wait my_done[1])
-                (49584, 3584, 16, 0, True),   # call 4 -> b=0, reuse (MUST wait my_done[0])
+                (49584, 3584, 15, 0, True),   # call 4 -> b=0, reuse (MUST wait my_done[0])
                 (33056, 7168, 18, 1, True),   # tapered B2 FC2 uses slots 16 and 17
             ]
             for n, k, exp_ch, exp_b, exp_wait_done in seq:

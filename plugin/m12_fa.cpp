@@ -34,8 +34,8 @@ __aicore__ inline void fence(int id = 0) {
 using HmQK = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2FAIQKT<false, false, true>,
     GemmShape<128, 128, 128>, GemmShape<128, 128, 128>, BF, Gemm::GemmType<B, Col>, HF>;
 
-template<class PartialT>
-using HmPVT = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2FAIPVT<false, false>,
+template<class PartialT, bool Unit = false>
+using HmPVT = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2FAIPVT<false, Unit>,
     GemmShape<128, 128, 128>, GemmShape<128, 128, 128>, HF, HF, Gemm::GemmType<PartialT, Row>>;
 
 template<int W, bool maximum>
@@ -667,7 +667,7 @@ __global__ __aicore__ void m22_3q_cont(GM_ADDR q_addr, GM_ADDR k_addr, GM_ADDR v
         for (int i = 0; i < 2; ++i) SetFlag<HardEvent::FIX_M>(i);
         Gemm::Block::BlockPingPongState state;
         ContQK qk;
-        HmPVT<PartialT> pv;
+        HmPVT<PartialT, true> pv;
         qk.SetPingPongState(&state);
         pv.SetPingPongState(&state);
         qk.init(res, D, D, M_BLK, D, W, 0);
@@ -952,7 +952,7 @@ __global__ __aicore__ void m22_3q_cont_batch(Documents docs, GM_ADDR ws) {
         for (int i = 0; i < 2; ++i) SetFlag<HardEvent::FIX_M>(i);
         Gemm::Block::BlockPingPongState state;
         ContQK qk;
-        HmPVT<PartialT> pv;
+        HmPVT<PartialT, true> pv;
         qk.SetPingPongState(&state);
         pv.SetPingPongState(&state);
         qk.init(res, D, D, M_BLK, D, W, 0);
@@ -1078,29 +1078,30 @@ __global__ __aicore__ void m22_3q_cont_batch(Documents docs, GM_ADDR ws) {
                     Max(mxNext, cur_f, mxCur, RH); VBAR;
                     Sub(alCur, mxCur, mxNext, RH);
                     Cast(row_h, mxNext, RoundMode::CAST_RINT, RH); VBAR;
-                    Exp(alCur, alCur, RH);
                     Brcb(bcast_h, row_h, 4, {1, 8}); VBAR;
                     for (int t = 0; t < T; ++t)
                         Sub(xCur[t * RH * D], xCur[t * RH * D], bcast_h, 128, RH, BinaryRepeatParams{1, 1, 0, 8, 8, 1});
+                    Exp(alCur, alCur, RH);
                     VBAR;
-                    Exp(xCur, xCur, RH * W); VBAR;
+                    Exp(xCur, xCur, RH * W);
 
                     SetFlag<HardEvent::V_MTE3>(sl);
                     WaitFlag<HardEvent::V_MTE3>(sl);
                     storeStrided32<W>(prBase, xCur, qi, sub, hi);
+                    if (c + 1U == chunks) CrossCoreSetFlag<2, PIPE_MTE3>(1);
                     SetFlag<HardEvent::MTE3_MTE2>(sl);
 
+                    VBAR;
                     reduceTree32<W, false>(row_h, xCur, tmp_h);
                     Cast(cur_f, row_h, RoundMode::CAST_NONE, RH);
                     Mul(sumCur, sumCur, alCur, RH); VBAR;
-                    Add(sumCur, sumCur, cur_f, RH); VBAR;
+                    Add(sumCur, sumCur, cur_f, RH);
                     SetFlag<HardEvent::V_MTE2>(sl);
                 }
                 WaitFlag<HardEvent::MTE3_MTE2>(0);
                 WaitFlag<HardEvent::V_MTE2>(0);
                 WaitFlag<HardEvent::MTE3_MTE2>(1);
                 WaitFlag<HardEvent::V_MTE2>(1);
-                CrossCoreSetFlag<2, PIPE_MTE3>(1);
                 qt.advance();
             }
             if (g >= Lead) {

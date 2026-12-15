@@ -12,6 +12,8 @@ import pad256
 
 _PEER_MAX_CHUNKS = 20
 _PEER_COLS = 5376
+_PEER_DIAMOND = (10, 18, 24, 22, 16, 10)
+_PEER_SMALL_LAST = (10, 18, 24, 24, 16, 8)
 
 
 def adaptive_chunks(rows, configured):
@@ -37,13 +39,12 @@ def p2p_chunks(rows, is_fc2=False):
     return max(1, int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4"))))
 
 
-def peer_hbm_slices(n, chunks, taper=False):
-    """256-aligned row slices for Direct Peer-HBM overlap (uniform or diamond-tapered)."""
+def peer_hbm_slices(n, chunks, taper=False, *, weights=_PEER_DIAMOND):
+    """256-aligned row slices for Direct Peer-HBM overlap (uniform or tapered)."""
     chunks = max(1, min(_PEER_MAX_CHUNKS, int(chunks)))
     if not taper or chunks <= 1:
         size = (n + chunks * 256 - 1) // (chunks * 256) * 256
         return [slice(j, min(j + size, n)) for j in range(0, n, size)]
-    weights = (10, 18, 24, 22, 16, 10)
 
     def integral(p):
         i = int(p)
@@ -70,16 +71,23 @@ def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
     full_aiv = max(1, int(full_aiv))
     batch = 3 if n > 35000 else 2 if n > 20000 else 1
     limited = full_aiv <= 40
-    if is_fc2:
+    weights = _PEER_DIAMOND
+    if is_fc2 and batch == 3:
+        op = "FC2"
+        chunks, mid = (20, 8) if limited else (10, 10)
+        tapered = True
+        if limited and "H3_PEER_FC2_TAPER" not in os.environ:
+            weights = _PEER_SMALL_LAST
+    elif is_fc2:
         op = "FC2"
         mid = 8
         tapered = limited and batch == 2
-        chunks = 18 if tapered else (6, 10, 16)[batch - 1]
+        chunks = 18 if tapered else (6, 10)[batch - 1]
     else:
         op = "OUT"
         wide_b2 = batch == 2 and not limited
         mid = 20 if wide_b2 else 16
-        tapered = not wide_b2
+        tapered = batch != 3 and not wide_b2
         chunks = 8 if batch == 1 else 14 if wide_b2 else 16
 
     chunks = max(1, int(os.getenv(f"H3_PEER_CHUNKS_B{batch}_{op}", str(chunks))))
@@ -87,7 +95,8 @@ def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
     taper = os.getenv(f"H3_PEER_{op}_TAPER", "1" if tapered else "0")
     if batch == 2:
         taper = os.getenv(f"H3_PEER_TAPER_{op}", taper)
-    return peer_hbm_slices(n, chunks, taper=taper == "1"), max(1, min(full_aiv, mid)), full_aiv
+    slices = peer_hbm_slices(n, chunks, taper=taper == "1", weights=weights)
+    return slices, max(1, min(full_aiv, mid)), full_aiv
 
 
 class PeerHBMContext:

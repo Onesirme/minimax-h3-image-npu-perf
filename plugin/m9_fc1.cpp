@@ -1,6 +1,7 @@
 #define K_MAX_SHAPE_DIM 0
 #include "catlass/arch/arch.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
+#include "preload_next_layout.hpp"
 #include "catlass/gemm/block/block_swizzle.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/kernel/matmul_activation.hpp"
@@ -346,7 +347,7 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
     }
 
     if constexpr (g_coreType == AscendC::AIC) {
-        Mmad mm(res);
+        Gemm::Block::PreloadNextLayout<Mmad> mm(res);
         uint64_t plane = (uint64_t)cap_hm * HK;
         GlobalTensor<B> ga, gs1, gs2, ga02, ga1s2;
         GlobalTensor<B> gb0, gb2, gb3, gb10, gb31, gs3, gs3b2;
@@ -368,7 +369,6 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
         Row lc(M0, N0);
         auto lb = layout::nZ::MakeLayout<B>(HK, HN);
         uint64_t step = 0;
-        bool first = true;
 
         for (uint32_t nb = 0; nb < NBANDS; ++nb) {
             uint32_t nt0 = nb * N_TILES_BAND;
@@ -397,39 +397,47 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
                 uint64_t pre_off = (uint64_t)r_global * HK;
                 auto off_b = lb.GetOffset(MatrixCoord{0, col0 + coord.n() * N0});
 
-                // Preload uses the current A stride for both tiles. Restart
-                // at each transition between raw (5376) and compact (2688) rows.
-                #define EMIT_S(A, LA, B_TILE, NEXT_A, NEXT_B, NEXT_SHAPE, MORE) do { \
+                // One stream per core, including compact/raw transitions and band changes.
+                #define EMIT_S(A, LA, B_TILE, NEXT_A, NEXT_LA, NEXT_B, NEXT_SHAPE) do { \
                     if (step >= Slots) CrossCoreWaitFlag(FuseApre ? 1 : 1+2*(step%Slots)); \
                     mm(A, LA, B_TILE, lb, scratch[(Slots * core + step % Slots) * TileElems], lc, \
-                       NEXT_A, NEXT_B, shape, NEXT_SHAPE, first, MORE); \
-                    first = !(MORE); \
+                       NEXT_A, NEXT_B, shape, NEXT_SHAPE, step == 0, step + 1 < total_steps, NEXT_LA); \
                     CrossCoreSetFlag<2, PIPE_FIX>(FuseApre ? 0 : 2*(step%Slots)); \
                     ++step; \
                 } while(0)
-                EMIT_S(ga[raw_top], la_raw, gb0[off_b], ga[raw_top + HK], gb2[off_b], shape, true);
-                EMIT_S(ga[raw_top + HK], la_raw, gb2[off_b], gs2[pre_off], gs3[off_b], shape, false);
-                EMIT_S(gs2[pre_off], la_pre, gs3[off_b], gs1[pre_off], gb10[off_b], shape, true);
-                EMIT_S(gs1[pre_off], la_pre, gb10[off_b], ga1s2[pre_off], gb3[off_b], shape, true);
-                EMIT_S(ga1s2[pre_off], la_pre, gb3[off_b], ga02[pre_off], gb31[off_b], shape, true);
-                EMIT_S(ga02[pre_off], la_pre, gb31[off_b], gs1[pre_off], gs3b2[off_b], shape, !bot_m);
-                if (bot_m) {
-                    shape = GemmCoord{bot_m, shape.n(), HK};
-                    // M7 and the next M1 both use the raw input stride.
-                    const bool more = i + stride < cnt;
-                    auto next = sched.GetBlockCoord(more ? i + stride : i);
-                    uint32_t row = next.m() * M0;
-                    uint32_t start = row < grid0 ? s0 : (row < grid0 + grid1 ? s1 : s2);
-                    uint32_t hm = row < grid0 ? hm0 : (row < grid0 + grid1 ? hm1 : hm2);
-                    uint32_t local = row < grid0 ? row :
-                        (row < grid0 + grid1 ? row - grid0 : row - grid0 - grid1);
-                    uint64_t next_a = (uint64_t)(start + local) * FULL_K;
-                    auto next_b = lb.GetOffset(MatrixCoord{0, col0 + next.n() * N0});
-                    GemmCoord next_shape{min(M0, hm - local), N0, HK};
-                    EMIT_S(ga[raw_bot + HK], la_raw, gs3b2[off_b], ga[next_a], gb0[next_b], next_shape, more);
-                } else {
-                    EMIT_S(gs1[pre_off], la_pre, gs3b2[off_b], gs1[pre_off], gs3b2[off_b], shape, false);
+                EMIT_S(ga[raw_top], la_raw, gb0[off_b], ga[raw_top + HK], la_raw, gb2[off_b], shape);
+                EMIT_S(ga[raw_top + HK], la_raw, gb2[off_b], gs2[pre_off], la_pre, gs3[off_b], shape);
+                EMIT_S(gs2[pre_off], la_pre, gs3[off_b], gs1[pre_off], la_pre, gb10[off_b], shape);
+                EMIT_S(gs1[pre_off], la_pre, gb10[off_b], ga1s2[pre_off], la_pre, gb3[off_b], shape);
+                EMIT_S(ga1s2[pre_off], la_pre, gb3[off_b], ga02[pre_off], la_pre, gb31[off_b], shape);
+
+                // Empty bottom halves still consume the seventh scratch slot.
+                auto m7_a = bot_m ? ga[raw_bot + HK] : gs1[pre_off];
+                const Row& m7_layout = bot_m ? la_raw : la_pre;
+                GemmCoord m7_shape{bot_m ? bot_m : top_m, shape.n(), HK};
+                EMIT_S(ga02[pre_off], la_pre, gb31[off_b], m7_a, m7_layout, gs3b2[off_b], m7_shape);
+                shape = m7_shape;
+
+                auto next = coord;
+                uint32_t next_col = col0;
+                if (i + stride < cnt) {
+                    next = sched.GetBlockCoord(i + stride);
+                } else if (step + 1 < total_steps) {
+                    // The final band may be narrower. Restart its swizzle at this core.
+                    next_col += N_TILES_BAND * N0;
+                    uint32_t next_n = min(HN - next_col, N_TILES_BAND * N0);
+                    Sched next_sched(GemmCoord{grid_m, next_n, HK}, MakeCoord(M0, N0));
+                    next = next_sched.GetBlockCoord(core);
                 }
+                uint32_t row = next.m() * M0;
+                uint32_t start = row < grid0 ? s0 : (row < grid0 + grid1 ? s1 : s2);
+                uint32_t hm = row < grid0 ? hm0 : (row < grid0 + grid1 ? hm1 : hm2);
+                uint32_t local = row < grid0 ? row :
+                    (row < grid0 + grid1 ? row - grid0 : row - grid0 - grid1);
+                uint64_t next_a = (uint64_t)(start + local) * FULL_K;
+                auto next_b = lb.GetOffset(MatrixCoord{0, next_col + next.n() * N0});
+                GemmCoord next_shape{min(M0, hm - local), N0, HK};
+                EMIT_S(m7_a, m7_layout, gs3b2[off_b], ga[next_a], la_raw, gb0[next_b], next_shape);
                 #undef EMIT_S
             }
         }

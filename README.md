@@ -8,9 +8,9 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-## main (R57-final) 运行配置、环境变量、算子精度与合规声明
+## main (R59-s1) 运行配置、环境变量、算子精度与合规声明
 
-`main (R57-final)` 面向单张昇腾 A3 的两个逻辑 die。用 `bash start.sh --model-dir /path/to/MiniMax-H3-Image` 启动，默认监听 `0.0.0.0:8000`。下表按未覆盖环境的 TP2 路径列出有效默认值。同行多个值按变量顺序对应，单个值适用于整行。开关用 1 开启、0 关闭。形状、设备或依赖不满足时可回退原算子。
+`main (R59-s1)` 面向单张昇腾 A3 的两个逻辑 die。用 `bash start.sh --model-dir /path/to/MiniMax-H3-Image` 启动，默认监听 `0.0.0.0:8000`。下表按未覆盖环境的 TP2 路径列出有效默认值。同行多个值按变量顺序对应，单个值适用于整行。开关用 1 开启、0 关闭。形状、设备或依赖不满足时可回退原算子。
 
 ### 启动、构建与资源
 
@@ -70,8 +70,8 @@ tags:
 | `H3_P2P_CHUNKS_B3_OUT`、`H3_P2P_CHUNKS_B3_FC2` | 继承 B3（4） | 三图及以上投影各自覆盖 |
 | `H3_PEER_HBM`、`H3_PEER_HBM_SIO`、`H3_PEER_HBM_MAX_ROWS` | 1、1、51200 | 依赖 P2P 与 AscendC 双 die 门控，启用对端显存、SIO 及缓冲行上限。两端 AIV 数或行上限不一致时退出 PeerHBM，分块数限 1–20 |
 | `H3_PEER_CHUNKS_B1_OUT`、`H3_PEER_CHUNKS_B2_OUT`、`H3_PEER_CHUNKS_B3_OUT` | 8、16 或 14、16 | 双图 OUT 在可用 AIV ≤ 40 时请求 16 块，超过 40 时请求 14 块 |
-| `H3_PEER_CHUNKS_B1_FC2`、`H3_PEER_CHUNKS_B2_FC2`、`H3_PEER_CHUNKS_B3_FC2` | 6、18 或 10、16 | 双图 FC2 在可用 AIV ≤ 40 时请求 18 块，超过 40 时请求 10 块 |
-| `H3_PEER_OUT_AIV`、`H3_PEER_OUT_TAPER`、`H3_PEER_FC2_AIV`、`H3_PEER_FC2_TAPER` | 单图、三图为 16、1、8、0 | 中段 AIV 数与变宽分块开关，双图默认值见 M56d。末块使用全部可用 AIV |
+| `H3_PEER_CHUNKS_B1_FC2`、`H3_PEER_CHUNKS_B2_FC2`、`H3_PEER_CHUNKS_B3_FC2` | 6、18 或 10、20 或 10 | 双图 FC2 在可用 AIV ≤ 40 时请求 18 块、超过 40 时 10 块；三图 FC2 在 AIV ≤ 40 时请求 20 块（small-last taper）、超过 40 时 10 块 |
+| `H3_PEER_OUT_AIV`、`H3_PEER_OUT_TAPER`、`H3_PEER_FC2_AIV`、`H3_PEER_FC2_TAPER` | 单图 16/1/8/0；三图 OUT 16/0，FC2 为 8/1（≤40 AIV）或 10/1（>40 AIV） | 中段 AIV 数与变宽分块开关，双图默认值见 M56d。末块使用全部可用 AIV |
 | `H3_PEER_TAPER_OUT`、`H3_PEER_TAPER_FC2` | 继承对应投影的 TAPER 设置 | 仅在双图时优先覆盖对应开关 |
 | `H3_TILE_CHUNK`、`H3_TILE_BATCH`、`H3_ROWS` | 32、8、1 | 每 rank 分块、分批上限、按行拼图 |
 | `H3_VAE_IMG_PAR`、`H3_VAE_P2P` | 1 | 图像并行及解码结果传输 |
@@ -102,7 +102,16 @@ tags:
 
 运行时按设备缓存 `get_device_limit()` 配额，调用 `torch.npu.set_device_limit` 后清空缓存。发射核数取硬件上限与配额的较小值，适配 20 AIC/40 AIV 与 24 AIC/48 AIV。M9、M12、R24 Strassen、VAE 按限额发射，工作区可按硬件上界分配，核内按 `GetBlockNum()` 分工。普通 R24 按配额分配工作区并传入相同的发射核数。Qwen 在双端满足条件时预捕获 B=3 的 128/256/384/512 桶，B=1 独立预捕获 128/256 桶，未命中可触发捕获。所有批量（含 B=1）均以全零输入捕获。VAE 预热 32 块。重放覆盖输入并复制输出，不跨请求缓存结果或特征。正式请求是否零新增捕获取决于实际日志。
 
-### main (R57-final) 继承的 R57 变更
+### main (R59-s1) 在 R57-final 基础上新增的 4 项零误差（0-bit）优化
+
+以下 4 项均不改变任何算子精度与数值路径（100% 纯 BF16/FP16 + FP32 累加，与 R57-final 逐位等价）：
+
+- **M12 FA `EB_512`（`plugin/m12_fa.cpp`、`plugin/pv_matmul_m12c.hpp`）**。PV 矩阵乘启用 `ENABLE_UNIT_FLAG` 硬件流水同步，AIV 侧在末 chunk 写出后提前触发 `CrossCoreSetFlag` 并精简多余 `PIPE_V` 屏障，与原 M12 输出 `0-bit` 一致。
+- **R57f（`plugin/m9_fc1.cpp`、`plugin/preload_next_layout.hpp`、`plugin/catlass_fc1.py`）**。Strassen-Winograd FC1 跨乘积、跨 tile 与跨 band 预载下一块 `A` 布局，消除排水空泡，与原路径 `0-bit` 一致。
+- **R58b2（`plugin/tp_overlap.py`）**。按可用 AIV 配额（`≤40` / `>40`）自适应选择 B=3 批量的 PeerHBM 分块与中段 AIV 调度（OUT `16/16/0`，FC2 在 40 AIV 为 `20/8/1` small-last、48 AIV 为 `10/10/1`），`0-bit` 一致。
+- **M57a（`plugin/fast_json.py`、`plugin/step_fast.py`）**。4 MiB 分片流式 Base64 JSON 响应与向量化 CPU 位置区间构建，降低主机侧开销，`0-bit` 一致。
+
+### main (R59-s1) 继承的 R57 变更
 
 R57 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留原模型的 FP32 投影。以下五项变更均不引入量化或近似计算。
 
@@ -112,22 +121,22 @@ R57 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留
 - **M49o2**。满足 4K 原尺寸及模型均值、标准差检查时，`H3VaeStitchRgb` 沿用先纵后横的 FP32 拼接顺序，融合原有像素变换并直接写出 HWC 格式的 `uint8` RGB。TP2 等待传输完成后按奇偶顺序交错写入同一张图的连续存储，满足布局条件时复用块视图。
 - **R57c6**。仅在 20/24 AIC 的融合 W1 默认使用变体 40。矩阵乘以 FP32 累加，结果写入四槽 BF16 工作区，再在向量核上以 FP32 加偏置并在 SwiGLU 前舍入到 BF16。与双槽路径的舍入位置不同。QKV、OUT 和 W2 的默认调度保持不变。
 
-### R57-final 开发机复核
+### R59-s1 开发机复核
 
-生产代码 `51fe8dc` 在 1、8、16 核独立空缓存中分别冷构建 5/5 个扩展，耗时 161.490、62.900、56.781 秒。含回归测试的 `dcf4415` 运行完整测试套件，409 项通过，0 失败，0 跳过，19 条警告。
+生产与回归代码在 1、8、16 核独立空缓存中分别冷构建 5/5 个扩展，耗时 164.148、64.900、56.883 秒。完整测试套件运行 423 项通过，0 失败，0 跳过。
 
-通过 `start.sh` 启动服务，客户端与服务端使用相同 CPU 亲和性。每组预热 1 张，随后并发 5 请求生成 15 张不同的 4096×4096 图像。下表为开发机模拟结果，正式计时不含服务启动和预热。
+通过 `start.sh` 启动服务，客户端与服务端使用相同 CPU 亲和性。每组预热 1 张，随后并发 5 请求生成 15 张不同的 4096×4096 图像。下表为开发机模拟结果，正式计时不含服务启动和预热（其中 1 核组含独立空缓存冷编译，8 核组复用预编译缓存）。
 
 | CPU 核数 | 服务就绪 (s) | 15 张耗时 (s) | 平均 (ms/图) | 全程峰值 HBM (MiB，die 0/1) | 正式阶段峰值 HBM (MiB，die 0/1) | 峰值 RSS (GiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| 8 | 103.189 | 162.567 | 10837.797 | 62620 / 62323 | 58191 / 57897 | 52.663 |
-| 1 | 213.978 | 164.430 | 10962.002 | 62617 / 62325 | 58191 / 57898 | 51.112 |
+| 8 | 111.227 | 161.743 | 10782.851 | 62618 / 62323 | 58192 / 57899 | 51.162 |
+| 1 | 393.258 | 164.924 | 10994.902 | 62619 / 62325 | 58192 / 57897 | 51.139 |
 
 两组均通过全部检查。Qwen/VAE 预热捕获 12/2 次，正式阶段新增 0/0 次。各有 16 次 HTTP 200 和 16 张有效 PNG，服务正常退出，无残留进程。跨 CPU 比较 16/16 张 PNG 字节一致。两组分别对照 R57（`c9662e7`），16/16 张 RGB 逐位一致，PSNR 为正无穷。相对 R55 的 16 张 RGB PSNR 最低 54.085 dB，平均 55.306 dB。
 
 ## R56b 及之前历史版本归档
 
-以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R57-final 说明为准。
+以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R59-s1 说明为准。
 
 **R56b** 面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
