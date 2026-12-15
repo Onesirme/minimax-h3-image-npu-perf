@@ -117,6 +117,9 @@ def _attention(attn, x, rope, project, ops=None, packed_qkv=None, defer_out=Fals
             _qk_bnsd[(batch * seq,)](q, k, rope[0], rope[1], oq, ok, seq, _EPS)
             ov = v.transpose(1, 2)
     out = F.scaled_dot_product_attention(oq, ok, ov)
+    if (defer_out and getattr(ops, "bnsd_out", False) and out.is_contiguous()
+            and out.shape == (batch, 16, seq, 64)):
+        return out
     out = out.transpose(1, 2).reshape(batch, seq, 1024)
     return out.contiguous() if defer_out else project(attn.to_out, out)
 

@@ -7,16 +7,18 @@ bundle=${dirs[0]}
 root=${dirs[1]}
 torch=${dirs[2]}
 npu=${dirs[3]}
+bisheng="$root/aarch64-linux/bin/bisheng"
+[[ -x "$bisheng" ]] || bisheng="bisheng"
 mkdir -p "$(dirname "$bundle")"
 if [[ ! -f "$bundle/_h3_vae_ext.so" ]]; then
     stage="$(mktemp -d "$bundle.XXXXXXXX")"
-    bisheng -x asc --npu-arch=dav-2201 -O3 -std=c++17 -fPIC -shared "$src/vae_ops.cpp" \
+    "$bisheng" -x asc --npu-arch=dav-2201 -O3 -std=c++17 -fPIC -shared "$src/vae_ops.cpp" \
         -I"$root/include" -L"$root/lib64" -lascendcl -lruntime -lascendc_runtime -o "$stage/vae_ops_m42.so"
     catlass=${H3_CATLASS_ROOT:-$src/third_party/catlass}
-    bisheng -x asc --npu-arch=dav-2201 -DCATLASS_ARCH=2201 -O3 -std=c++17 -fPIC -shared \
+    "$bisheng" -x asc --npu-arch=dav-2201 -DCATLASS_ARCH=2201 -O3 -std=c++17 -fPIC -shared \
         -I"$catlass/include" -I"$root/include" "$src/vae_w1_swiglu.cpp" -L"$root/lib64" \
         -lascendcl -lruntime -lascendc_runtime -ltiling_api -lplatform -o "$stage/vae_w1_swiglu.so"
-    bisheng -x asc --npu-arch=dav-2201 -DCATLASS_ARCH=2201 -O3 -std=c++17 -fPIC -shared \
+    "$bisheng" -x asc --npu-arch=dav-2201 -DCATLASS_ARCH=2201 -O3 -std=c++17 -fPIC -shared \
         -I"$catlass/include" -I"$root/include" "$src/vae_fused_gemm.cpp" -L"$root/lib64" \
         -lascendcl -lruntime -lascendc_runtime -ltiling_api -lplatform -o "$stage/vae_fused_gemm.so"
     g++ -std=c++17 -O3 -shared -fPIC -I"${dirs[4]}" -I"$root/include" \

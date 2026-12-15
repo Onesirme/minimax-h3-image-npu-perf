@@ -8,7 +8,7 @@ extern "C" {
 int m9_strassen_fc1_apre(void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t);
 int m9(void*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, int);
-int m9mm(void*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
+int m9mm_ex(void*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, int, int);
 int m9cores();
 int m9aiv();
 int m9_strassen_bpre(void*, uint8_t*, uint8_t*, int);
@@ -50,13 +50,13 @@ static PyObject* launch(PyObject*, PyObject* args) {
 
 static PyObject* launch_mm(PyObject*, PyObject* args) {
     PyObject* tensors;
-    int rows, k;
-    if (!PyArg_ParseTuple(args, "Oii", &tensors, &rows, &k)) return nullptr;
+    int rows, k, cores = 0, flip = 0;
+    if (!PyArg_ParseTuple(args, "Oii|ii", &tensors, &rows, &k, &cores, &flip)) return nullptr;
     std::array<uint8_t*, 3> p;
     if (!unpack_ptrs(tensors, p)) return nullptr;
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    at_npu::native::OpCommand::RunOpApi("M25Gemm", [p, stream, rows, k]() -> int {
-        return m9mm(stream, p[0], p[1], p[2], rows, k);
+    at_npu::native::OpCommand::RunOpApi("M25Gemm", [p, stream, rows, k, cores, flip]() -> int {
+        return m9mm_ex(stream, p[0], p[1], p[2], rows, k, cores, flip);
     });
     Py_RETURN_NONE;
 }

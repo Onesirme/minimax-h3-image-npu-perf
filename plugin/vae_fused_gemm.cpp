@@ -15,9 +15,9 @@ using A = Gemm::GemmType<B, Row>;
 using W = Gemm::GemmType<B, layout::nZ>;
 using Bias = Gemm::GemmType<float, layout::VectorLayout>;
 constexpr uint32_t M = 128, R = M / 2, D = 64, Width = 1024;
-template<uint32_t N>
+template<uint32_t N, uint32_t K0 = 64>
 using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2PingpongBias<true>,
-    GemmShape<M, N, 256>, GemmShape<M, N, 64>, A, W, A, Bias>;
+    GemmShape<M, N, 256>, GemmShape<M, N, K0>, A, W, A, Bias>;
 
 __aicore__ inline void inverse(LocalTensor<float> inv, LocalTensor<float> tmp,
                                uint32_t rows, float factor) {
@@ -120,7 +120,7 @@ __aicore__ inline void pack_heads(GlobalTensor<B> scratch, GlobalTensor<B> q,
 
 #define GM(name, ptr) GlobalTensor<B> name; name.SetGlobalBuffer((__gm__ B*)ptr)
 
-template<uint32_t SW, uint32_t Direction>
+template<uint32_t SW, uint32_t Direction, uint32_t K0 = 64>
 __global__ __aicore__ void H3VaeQkvPackFused(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
     GM_ADDR cos, GM_ADDR sin, GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR ws, uint32_t m, uint32_t seq) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -128,7 +128,7 @@ __global__ __aicore__ void H3VaeQkvPackFused(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
     if constexpr (g_coreType == AscendC::AIC) {
         constexpr uint32_t N = 2 * D;
         Arch::Resource<Arch::AtlasA2> res;
-        Mmad<N> mm(res);
+        Mmad<N, K0> mm(res);
         GM(a, x); GM(weight, w);
         GlobalTensor<float> b;
         b.SetGlobalBuffer((__gm__ float*)bias);
@@ -152,20 +152,66 @@ __global__ __aicore__ void H3VaeQkvPackFused(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
     PipeBarrier<PIPE_ALL>();
 }
 
+// Copy four consecutive heads into an L1 zN tile without a GM transpose.
+// Each row interval crosses at most one batch boundary (M <= S).
+struct HeadCopy {
+    using LayoutDst = layout::zN;
+    using LayoutSrc = Row;
+    uint32_t seq, pos, column;
+    __aicore__ inline void operator()(const LocalTensor<B>& dst, const GlobalTensor<B>& src,
+                                     const LayoutDst& ld, const Row& ls) {
+        uint32_t rows = ls.shape(0), first = seq - pos < rows ? seq - pos : rows;
+        // CATLASS already advanced src by column elements of the logical row.
+        // Add the remaining displacement to the corresponding BNSD head.
+        uint32_t offset = column * (seq - 1);
+        column = (column + ls.shape(1)) % Width;
+        Nd2NzParams cfg{};
+        cfg.ndNum = 1;
+        cfg.nValue = first;
+        cfg.dValue = D;
+        cfg.srcDValue = D;
+        cfg.dstNzC0Stride = ld.stride(3) / 16;
+        cfg.dstNzNStride = 1;
+        for (uint32_t h = 0; h < 4; ++h) {
+            auto base = dst[h * D * M];
+            auto ptr = src[offset + h * seq * D];
+            cfg.nValue = first;
+            DataCopy(base, ptr, cfg);
+            if (first < rows) {
+                cfg.nValue = rows - first;
+                DataCopy(base[first * 16], ptr[(16 * seq - pos) * D], cfg);
+            }
+        }
+    }
+};
+
+using Standard = Gemm::Tile::TileCopy<Arch::AtlasA2, A, W, A, Bias>;
+struct HeadTiles : Standard { using CopyGmToL1A = HeadCopy; };
+using HeadBase = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2PingpongBias<true>,
+    GemmShape<M, 256, 256>, GemmShape<M, 256, 64>, A, W, A, Bias, HeadTiles>;
+struct HeadMmad : HeadBase {
+    __aicore__ inline HeadMmad(Arch::Resource<Arch::AtlasA2>& res) : HeadBase(res) {}
+    __aicore__ inline void setRow(uint32_t seq, uint32_t pos) {
+        copyGmToL1A.seq = seq;
+        copyGmToL1A.pos = pos;
+        copyGmToL1A.column = 0;
+    }
+};
+
 // Each Cube work item owns one independent (row, column) tile. Only its
 // two vector lanes consume the alternating tile slots before reuse.
-template<uint32_t K>
+template<uint32_t K, uint32_t SW = 3, bool Heads = false>
 __global__ __aicore__ void H3VaeProjResScale(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
-    GM_ADDR skip, GM_ADDR scale, GM_ADDR y, GM_ADDR ws, uint32_t m) {
+    GM_ADDR skip, GM_ADDR scale, GM_ADDR y, GM_ADDR ws, uint32_t m, uint32_t seq) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     constexpr uint32_t N = 256, Tile = M * N;
     GM(scratch, ws);
-    Gemm::Block::GemmIdentityBlockSwizzle<3, 0> sched(
+    Gemm::Block::GemmIdentityBlockSwizzle<SW, 0> sched(
         GemmCoord{m, Width, K}, MakeCoord(M, N));
     const uint32_t count = sched.GetCoreLoops(), stride = GetBlockNum();
     if constexpr (g_coreType == AscendC::AIC) {
         Arch::Resource<Arch::AtlasA2> res;
-        Mmad<N> mm(res);
+        std::conditional_t<Heads, HeadMmad, Mmad<N>> mm(res);
         GM(a, x); GM(weight, w);
         GlobalTensor<float> b;
         b.SetGlobalBuffer((__gm__ float*)bias);
@@ -176,7 +222,13 @@ __global__ __aicore__ void H3VaeProjResScale(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
             auto coord = sched.GetBlockCoord(i);
             uint32_t col = coord.n() * N;
             if (t >= 2) CrossCoreWaitFlag(1);
-            mm(a[coord.m() * M * K], la, weight[lw.GetOffset(MatrixCoord{0, col})], lw,
+            uint32_t row = coord.m() * M, base = row * K;
+            if constexpr (Heads) {
+                uint32_t pos = row % seq;
+                base = (row - pos) * K + pos * D;
+                mm.setRow(seq, pos);
+            }
+            mm(a[base], la, weight[lw.GetOffset(MatrixCoord{0, col})], lw,
                scratch[(2 * core + t % 2) * Tile], lc, b[col], sched.GetActualBlockShape(coord));
             CrossCoreSetFlag<2, PIPE_FIX>(0);
         }
@@ -243,7 +295,9 @@ __global__ __aicore__ void H3VaeProjResScale(GM_ADDR x, GM_ADDR w, GM_ADDR bias,
 using Ptr = uint8_t*;
 extern "C" void vae_qkv(int n, void* stream, Ptr x, Ptr w, Ptr b, Ptr c, Ptr s, Ptr q, Ptr k,
                         Ptr v, Ptr ws, int rows, int seq, int variant) {
-    if (variant == 1)
+    if (variant == 3)
+        VaeFused::H3VaeQkvPackFused<3, 0, 128><<<n, nullptr, stream>>>(x, w, b, c, s, q, k, v, ws, rows, seq);
+    else if (variant == 1)
         VaeFused::H3VaeQkvPackFused<5, 0><<<n, nullptr, stream>>>(x, w, b, c, s, q, k, v, ws, rows, seq);
     else if (variant == 2)
         VaeFused::H3VaeQkvPackFused<4, 1><<<n, nullptr, stream>>>(x, w, b, c, s, q, k, v, ws, rows, seq);
@@ -251,9 +305,13 @@ extern "C" void vae_qkv(int n, void* stream, Ptr x, Ptr w, Ptr b, Ptr c, Ptr s, 
         VaeFused::H3VaeQkvPackFused<3, 0><<<n, nullptr, stream>>>(x, w, b, c, s, q, k, v, ws, rows, seq);
 }
 extern "C" void vae_proj_scale(int n, void* stream, Ptr x, Ptr w, Ptr b, Ptr skip, Ptr scale,
-                               Ptr y, Ptr ws, int rows, int k) {
-    if (k == 1024)
-        VaeFused::H3VaeProjResScale<1024><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows);
+                               Ptr y, Ptr ws, int rows, int k, int seq, int option) {
+    if (option == 2)
+        VaeFused::H3VaeProjResScale<1024, 3, true><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows, seq);
+    else if (k == 1024)
+        VaeFused::H3VaeProjResScale<1024><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows, seq);
+    else if (option == 1)
+        VaeFused::H3VaeProjResScale<4096, 1><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows, seq);
     else
-        VaeFused::H3VaeProjResScale<4096><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows);
+        VaeFused::H3VaeProjResScale<4096><<<n, nullptr, stream>>>(x, w, b, skip, scale, y, ws, rows, seq);
 }

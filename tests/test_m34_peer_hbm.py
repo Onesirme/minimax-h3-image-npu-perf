@@ -14,8 +14,8 @@ class PeerHBMPlanTests(unittest.TestCase):
             for n, is_fc2, exp_chunks, exp_mid in (
                 (49584, False, 16, 16),
                 (49584, True, 15, 8),
-                (33056, False, 10, 16),
-                (33056, True, 10, 8),
+                (33056, False, 16, 16),
+                (33056, True, 13, 8),  # 14 requested, 13 slices after 256-row alignment
                 (16528, False, 8, 16),
                 (16528, True, 6, 8),
             ):
@@ -73,7 +73,7 @@ class PeerHBMPlanTests(unittest.TestCase):
             seq = [
                 (49584, 3584, 16, 0, False),  # call 0 -> b=0, first use (no my_done wait)
                 (49584, 7168, 15, 1, False),  # call 1 -> b=1, first use (no my_done wait)
-                (33056, 3584, 10, 0, True),   # call 2 -> b=0, reuse (MUST wait my_done[0])
+                (33056, 3584, 16, 0, True),   # call 2 -> b=0, reuse (MUST wait my_done[0])
                 (16528, 7168, 6, 1, True),    # call 3 -> b=1, reuse (MUST wait my_done[1])
                 (49584, 3584, 16, 0, True),   # call 4 -> b=0, reuse (MUST wait my_done[0])
             ]

@@ -71,7 +71,7 @@ def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
         if n > 35000:
             chunks = int(os.getenv("H3_PEER_CHUNKS_B3_FC2", "16"))
         elif n > 20000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_FC2", "10"))
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_FC2", "14"))
         else:
             chunks = int(os.getenv("H3_PEER_CHUNKS_B1_FC2", "6"))
         av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_FC2_AIV", "8"))))
@@ -80,7 +80,7 @@ def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
         if n > 35000:
             chunks = int(os.getenv("H3_PEER_CHUNKS_B3_OUT", "16"))
         elif n > 20000:
-            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_OUT", "10"))
+            chunks = int(os.getenv("H3_PEER_CHUNKS_B2_OUT", "16"))
         else:
             chunks = int(os.getenv("H3_PEER_CHUNKS_B1_OUT", "8"))
         av_mid = max(1, min(full_aiv, int(os.getenv("H3_PEER_OUT_AIV", "16"))))
@@ -175,7 +175,7 @@ class PeerHBMContext:
                    "queued_wait_notify", "queued_gate_p2p_peer")
             if lib is not None and all(hasattr(lib, fn) for fn in req):
                 my_dev = int(torch.npu.current_device())
-                full_aiv = int(lib.aiv())
+                full_aiv = ascendc_runtime.aiv_count(my_dev)
                 ok1 = full_aiv > 0
         except Exception:
             ok1 = False

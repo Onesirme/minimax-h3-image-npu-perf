@@ -160,7 +160,9 @@ def install(attn):
     lib = load()
     if lib is None:
         return False
-    cores = lib.cores()
+    from ascendc_runtime import clamp_cores
+    hardware_cores = lib.cores()
+    cores = clamp_cores(hardware_cores, w.device, 'cube_core_num')
     if cores <= 0:
         return False
     # Older queue modules only accept complete 128-row half tiles.
@@ -169,6 +171,7 @@ def install(attn):
     use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1'
     w.data = pack_strassen(raw) if use_strassen else pack(raw)
 
+    # FC1 shares these buffers and can still launch on the full hardware grid.
     def strassen_prep(phase, *pargs):
         if phase == 'init':
             y, av_cores = pargs
@@ -179,7 +182,7 @@ def install(attn):
             if not spans or not any(sp[2] for sp in spans):
                 return None
             total_hm = sum(sp[2] for sp in spans)
-            ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
+            ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, total_hm)
             lib.strassen_bpre((w, ws['ws_b']), av_cores)
             return dict(y_ptr=y.data_ptr(), y_len=len(y), spans=spans, ws=ws,
                         total_hm=total_hm, r_done=[0] * len(spans), launched=[not sp[2] for sp in spans])
@@ -208,7 +211,7 @@ def install(attn):
             ws = state['ws']
         else:
             state = None
-            ws = _get_strassen_ws(w.device, w.dtype, cores, 0)
+            ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, 0)
         args = (tensors + (ws['ws_tile'], ws['ws_a'], ws['ws_b']), meta,
                 attn.q_norm.variance_epsilon, fp16, ws['cap_hm'], cores, *_schedule(cores, len(spans)))
         if state is None:
@@ -260,7 +263,7 @@ def install(attn):
         if use_strassen:
             project_strassen(x, totals, tensors, meta, int(v_fp16))
         else:
-            ws = x.new_empty((cores, 2, 128, 256))
+            ws = x.new_empty((hardware_cores, 2, 128, 256))
             lib.launch(tensors + (ws,), meta, attn.q_norm.variance_epsilon, int(v_fp16))
         return tuple(tuple(t[(end-pad)*28:end*28].view(1, 28, pad, 128)
                            for t in (q, k, v)) for end, (_, _, pad) in zip(ends, requests))

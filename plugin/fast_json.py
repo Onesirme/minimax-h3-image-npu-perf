@@ -115,23 +115,52 @@ def serialize(response, model, image, stash=None):
         return response
 
 
-def _workers():
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    if cpus <= 2:
-        return 1
-    # A pod may have a tighter CFS quota than its allowed CPU mask.
-    root = Path("/sys/fs/cgroup")
+def _cpu_quota(path):
     try:
-        if (root / "cpu.max").exists():
-            quota, period = (root / "cpu.max").read_text().split()
-        else:
-            quota = (root / "cpu/cpu.cfs_quota_us").read_text()
-            period = (root / "cpu/cpu.cfs_period_us").read_text()
-        if quota != "max" and 0 < int(quota) <= 2 * int(period):
-            return 1
+        quota, period = path.read_text().split()
+        if quota != "max" and int(quota) > 0 and int(period) > 0:
+            return max(1, int(quota) // int(period))
     except (OSError, ValueError):
         pass
-    return 2
+    return None
+
+
+def _effective_cpus():
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    root = Path("/sys/fs/cgroup")
+    limit = _cpu_quota(root / "cpu.max")
+    if limit is None:
+        try:
+            for line in Path("/proc/self/cgroup").read_text().splitlines():
+                if line.startswith("0::/"):
+                    rel = Path(line[4:])
+                    if rel.parts and ".." not in rel.parts and not rel.is_absolute():
+                        limit = _cpu_quota(root / rel / "cpu.max")
+                    break
+        except OSError:
+            pass
+    if limit is None:
+        try:
+            quota = int((root / "cpu/cpu.cfs_quota_us").read_text())
+            period = int((root / "cpu/cpu.cfs_period_us").read_text())
+            if quota > 0 and period > 0:
+                limit = max(1, quota // period)
+        except (OSError, ValueError):
+            pass
+    return min(cpus, limit) if limit is not None else cpus
+
+
+def _workers():
+    override = os.getenv("H3_POSTPROC_WORKERS")
+    if override:
+        return max(1, int(override))
+    cpus = _effective_cpus()
+    if cpus <= 2:
+        return 1
+    if cpus == 3:
+        return 2
+    wave = int(os.getenv("H3_WAVE", "2"))
+    return min(max(2, wave), max(2, cpus // 2))
 
 
 # The scheduler and the ASGI loop run in different threads of the API server.
@@ -208,7 +237,7 @@ def install(server):
         # and start DiT (325–348 ms from admission for two or three images).
         pace_s = int(os.getenv("H3_POSTPROC_PACE_MS", "400")) / 1000 if workers == 1 else 0
         pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-post")
-        print(f"[H3] async_postproc workers={workers}", flush=True)
+        print(f"[H3] async_postproc workers={workers} pace_ms={pace_s * 1000:.0f}", flush=True)
 
     def render(*args, **kwargs):
         if os.getenv("H3_FAST_JSON") != "1" or orjson is None:

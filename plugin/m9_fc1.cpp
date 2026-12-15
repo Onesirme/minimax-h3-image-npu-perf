@@ -84,14 +84,15 @@ __global__ __aicore__ void fc1(GM_ADDR x, GM_ADDR w, GM_ADDR out, GM_ADDR ws, ui
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-template<uint32_t K, uint32_t N = 5376, uint32_t SW = 3>
-__global__ __aicore__ void gemm_aic_nz(GM_ADDR x, GM_ADDR w, GM_ADDR out, uint32_t m) {
+template<uint32_t K, uint32_t N = 5376, uint32_t SW = 3, bool Preload = false>
+__global__ __aicore__ void gemm_aic_nz(GM_ADDR x, GM_ADDR w, GM_ADDR out, uint32_t m, bool flip) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     using namespace AscendC;
     using Row = layout::RowMajor;
     using AType = Gemm::GemmType<B, Row>;
     using BType = Gemm::GemmType<B, layout::nZ>;
-    using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
+    using Policy = std::conditional_t<Preload, Gemm::MmadAtlasA2Preload<true>, Gemm::MmadAtlasA2Pingpong<true>>;
+    using Mmad = Gemm::Block::BlockMmad<Policy,
         GemmShape<M0, N0, 256>, GemmShape<M0, N0, 64>, AType, BType, AType>;
     using Sched = Gemm::Block::GemmIdentityBlockSwizzle<SW, 0>;
     Resource res;
@@ -107,10 +108,24 @@ __global__ __aicore__ void gemm_aic_nz(GM_ADDR x, GM_ADDR w, GM_ADDR out, uint32
     uint32_t core = GetBlockIdx();
     for (uint32_t i = core; i < count; i += stride) {
         auto coord = sched.GetBlockCoord(i);
+        if constexpr (Preload) {
+            if (flip) coord = GemmCoord{coord.m(), N / N0 - 1 - coord.n(), 0};
+        }
         auto shape = sched.GetActualBlockShape(coord);
         auto off_b = lb.GetOffset(MatrixCoord{0, coord.n() * N0});
-        mm(a[(int64_t)coord.m() * M0 * K], la, b[off_b], lb,
-           c[(int64_t)coord.m() * M0 * N + coord.n() * N0], lc, shape);
+        auto tile_a = a[(int64_t)coord.m() * M0 * K];
+        auto tile_c = c[(int64_t)coord.m() * M0 * N + coord.n() * N0];
+        if constexpr (Preload) {
+            // Prefetch the next tile owned by this core in the same N traversal.
+            const bool more = i + stride < count;
+            auto next = sched.GetBlockCoord(more ? i + stride : i);
+            if (flip) next = GemmCoord{next.m(), N / N0 - 1 - next.n(), 0};
+            auto next_b = lb.GetOffset(MatrixCoord{0, next.n() * N0});
+            mm(tile_a, la, b[off_b], lb, tile_c, lc, a[(int64_t)next.m() * M0 * K],
+               b[next_b], shape, sched.GetActualBlockShape(next), i == core, more);
+        } else {
+            mm(tile_a, la, b[off_b], lb, tile_c, lc, shape);
+        }
     }
     AscendC::PipeBarrier<PIPE_ALL>();
 }
@@ -295,7 +310,9 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
     using Row = layout::RowMajor;
     using AType = Gemm::GemmType<B, Row>;
     using BType = Gemm::GemmType<B, layout::nZ>;
-    using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
+    using Policy = std::conditional_t<FuseApre, Gemm::MmadAtlasA2Preload<true>,
+                                      Gemm::MmadAtlasA2Pingpong<true>>;
+    using Mmad = Gemm::Block::BlockMmad<Policy,
         GemmShape<M0, N0, 256>, GemmShape<M0, N0, 64>, AType, BType, AType>;
     using Sched = Gemm::Block::GemmIdentityBlockSwizzle<SW, 0>;
 
@@ -350,6 +367,7 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
         Row lc(M0, N0);
         auto lb = layout::nZ::MakeLayout<B>(HK, HN);
         uint64_t step = 0;
+        bool first = true;
 
         for (uint32_t nb = 0; nb < NBANDS; ++nb) {
             uint32_t nt0 = nb * N_TILES_BAND;
@@ -378,26 +396,63 @@ __global__ __aicore__ void strassen_fc1_swiglu_spans(
                 uint64_t pre_off = (uint64_t)r_global * HK;
                 auto off_b = lb.GetOffset(MatrixCoord{0, col0 + coord.n() * N0});
 
-                #define EMIT_S(A_src, a_off, la, B_src) do { \
-                    if (step >= 2) CrossCoreWaitFlag(1); \
-                    mm((A_src)[(a_off)], (la), (B_src)[off_b], lb, scratch[(2 * core + (step & 1)) * TileElems], lc, shape); \
-                    CrossCoreSetFlag<2, PIPE_FIX>(0); \
-                    ++step; \
-                } while(0)
-                EMIT_S(ga, raw_top, la_raw, gb0);
-                EMIT_S(ga, raw_top + HK, la_raw, gb2);
-                EMIT_S(gs2, pre_off, la_pre, gs3);
-                EMIT_S(gs1, pre_off, la_pre, gb10);
-                EMIT_S(ga1s2, pre_off, la_pre, gb3);
-                EMIT_S(ga02, pre_off, la_pre, gb31);
-                if (bot_m) {
-                    shape = GemmCoord{bot_m, shape.n(), HK};
-                    EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                if constexpr (FuseApre) {
+                    // Preload uses the current A stride for both tiles. Restart
+                    // at each transition between raw (5376) and compact (2688) rows.
+                    #define EMIT_S(A, LA, B_TILE, NEXT_A, NEXT_B, NEXT_SHAPE, MORE) do { \
+                        if (step >= 2) CrossCoreWaitFlag(1); \
+                        mm(A, LA, B_TILE, lb, scratch[(2 * core + (step & 1)) * TileElems], lc, \
+                           NEXT_A, NEXT_B, shape, NEXT_SHAPE, first, MORE); \
+                        first = !(MORE); \
+                        CrossCoreSetFlag<2, PIPE_FIX>(0); \
+                        ++step; \
+                    } while(0)
+                    EMIT_S(ga[raw_top], la_raw, gb0[off_b], ga[raw_top + HK], gb2[off_b], shape, true);
+                    EMIT_S(ga[raw_top + HK], la_raw, gb2[off_b], gs2[pre_off], gs3[off_b], shape, false);
+                    EMIT_S(gs2[pre_off], la_pre, gs3[off_b], gs1[pre_off], gb10[off_b], shape, true);
+                    EMIT_S(gs1[pre_off], la_pre, gb10[off_b], ga1s2[pre_off], gb3[off_b], shape, true);
+                    EMIT_S(ga1s2[pre_off], la_pre, gb3[off_b], ga02[pre_off], gb31[off_b], shape, true);
+                    EMIT_S(ga02[pre_off], la_pre, gb31[off_b], gs1[pre_off], gs3b2[off_b], shape, !bot_m);
+                    if (bot_m) {
+                        shape = GemmCoord{bot_m, shape.n(), HK};
+                        // M7 and the next M1 both use the raw input stride.
+                        const bool more = i + stride < cnt;
+                        auto next = sched.GetBlockCoord(more ? i + stride : i);
+                        uint32_t row = next.m() * M0;
+                        uint32_t start = row < grid0 ? s0 : (row < grid0 + grid1 ? s1 : s2);
+                        uint32_t hm = row < grid0 ? hm0 : (row < grid0 + grid1 ? hm1 : hm2);
+                        uint32_t local = row < grid0 ? row :
+                            (row < grid0 + grid1 ? row - grid0 : row - grid0 - grid1);
+                        uint64_t next_a = (uint64_t)(start + local) * FULL_K;
+                        auto next_b = lb.GetOffset(MatrixCoord{0, col0 + next.n() * N0});
+                        GemmCoord next_shape{min(M0, hm - local), N0, HK};
+                        EMIT_S(ga[raw_bot + HK], la_raw, gs3b2[off_b], ga[next_a], gb0[next_b], next_shape, more);
+                    } else {
+                        EMIT_S(gs1[pre_off], la_pre, gs3b2[off_b], gs1[pre_off], gs3b2[off_b], shape, false);
+                    }
+                    #undef EMIT_S
                 } else {
-                    // For a fully virtual lower tile, its s1 plane is zero.
-                    EMIT_S(gs1, pre_off, la_pre, gs3b2);
+                    #define EMIT_S(A_src, a_off, la, B_src) do { \
+                        if (step >= 2) CrossCoreWaitFlag(1); \
+                        mm((A_src)[(a_off)], (la), (B_src)[off_b], lb, scratch[(2 * core + (step & 1)) * TileElems], lc, shape); \
+                        CrossCoreSetFlag<2, PIPE_FIX>(0); \
+                        ++step; \
+                    } while(0)
+                    EMIT_S(ga, raw_top, la_raw, gb0);
+                    EMIT_S(ga, raw_top + HK, la_raw, gb2);
+                    EMIT_S(gs2, pre_off, la_pre, gs3);
+                    EMIT_S(gs1, pre_off, la_pre, gb10);
+                    EMIT_S(ga1s2, pre_off, la_pre, gb3);
+                    EMIT_S(ga02, pre_off, la_pre, gb31);
+                    if (bot_m) {
+                        shape = GemmCoord{bot_m, shape.n(), HK};
+                        EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                    } else {
+                        // For a fully virtual lower tile, its s1 plane is zero.
+                        EMIT_S(gs1, pre_off, la_pre, gs3b2);
+                    }
+                    #undef EMIT_S
                 }
-                #undef EMIT_S
             }
         }
     } else {
@@ -785,11 +840,19 @@ extern "C" int m9(void* stream,uint8_t* x,uint8_t* w,uint8_t* y,uint8_t* ws,uint
     else fc1<layout::ColumnMajor><<<cores,0,stream>>>(x,w,y,ws,m);
     return 0;
 }
-extern "C" int m9mm(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k) {
-    int cores = m9cores();
-    if (k == 3584) gemm_aic_nz<3584, 5376, 3><<<cores, 0, stream>>>(x, w, y, m);
-    else if (k == 7168) gemm_aic_nz<7168, 5376, 3><<<cores, 0, stream>>>(x, w, y, m);
+extern "C" int m9mm_ex(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k,
+                       int cores, int flip) {
+    if (cores <= 0) cores = m9cores();
+    if (k == 3584)
+        gemm_aic_nz<3584, 5376, 3><<<cores, 0, stream>>>(x, w, y, m, false);
+    else if (k == 7168 && cores <= 20)
+        gemm_aic_nz<7168, 5376, 3, true><<<cores, 0, stream>>>(x, w, y, m, flip != 0);
+    else if (k == 7168)
+        gemm_aic_nz<7168, 5376, 3, false><<<cores, 0, stream>>>(x, w, y, m, false);
     return 0;
+}
+extern "C" int m9mm(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k) {
+    return m9mm_ex(stream, x, w, y, m, k, 0, 0);
 }
 extern "C" int m9_strassen_bpre(void* stream, uint8_t* w_quads, uint8_t* ws_b, int cores) {
     if (cores <= 0) cores = m9aiv();

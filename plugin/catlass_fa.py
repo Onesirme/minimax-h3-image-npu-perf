@@ -67,6 +67,13 @@ def load(build=False):
         return None
 
 
+def _core_counts(lib, dev):
+    from ascendc_runtime import clamp_cores
+    # The native M12 launcher sizes its grid independently of the Python schedule.
+    hardware = lib.cores()
+    return hardware, clamp_cores(hardware, dev, "cube_core_num")
+
+
 def run_bsnd(q, k, v_fp16, out_bsnd, used):
     """Run dense BNSD -> direct BSND into out_bsnd[:used] (shape [used, 28, 128])."""
     import torch
@@ -75,12 +82,12 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
         return False
     stride_s = q.shape[2]
     heads = q.shape[1]
-    cores = lib.cores()
     dev = q.device
+    hardware, cores = _core_counts(lib, dev)
     ws = _ws.get(dev)
     mode = int(os.getenv("H3_M12_MODE", "35124"))
     q_blocks, slots = (3, 4) if mode in (35123, 35124) else (2, 3)
-    need = cores * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
+    need = hardware * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws
@@ -115,7 +122,7 @@ def run_bsnd_batch(groups, out_bsnd, requests):
         docs.append((q, k, v, out_bsnd[offset:offset + total], used, stride, total))
         groups_3q += heads * ((used + 383) // 384)
         offset += total
-    cores = lib.cores()
+    hardware, cores = _core_counts(lib, dev)
     if (len(docs) == 1 or len(docs) > 4 or os.getenv("H3_M12_MODE", "35124") != "35124"
             or any(not 512 < r[1] <= 32768 for r in requests)
             or heads > 64 or groups_3q // cores + 3 > 512):
@@ -126,7 +133,7 @@ def run_bsnd_batch(groups, out_bsnd, requests):
                 y[used:].zero_()
         return True
     ws = _ws.get(dev)
-    need = cores * 4 * 3 * 128 * (4 * 512 + 4 * 128)
+    need = hardware * 4 * 3 * 128 * (4 * 512 + 4 * 128)
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws

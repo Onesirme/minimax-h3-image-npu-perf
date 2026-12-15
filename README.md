@@ -8,12 +8,7 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-本方案面向单张昇腾 A3（双逻辑 Die、各 64 GiB HBM，动态兼容 `Ascend910_9362` 20-AIC/40-AIV 与 `Ascend910_9382` 24-AIC/48-AIV），基于参考镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 及官方挂载的 `MiniMax-H3-Image` 权重实现端到端离线推理加速。仓库不含任何模型权重、预生成图片或预编译产物。
-
-- **严格遵守赛题合规边界**：全部使用官方挂载权重，**零模型量化**（无权重量化、激活动态量化或算子内部临时量化）；严格执行每图完整 6 步 × 50 层稠密 DiT、50 层 Qwen3-VL 文本编码与完整 4K VAE 解码，**零跳步/跳层/稀疏/Token Drop/跨步或跨请求特征缓存**；所有权重布局重排（`FRACTAL_NZ` / 象限重排）均在服务启动/首次前向时由官方权重在线无损生成（`0-ULP` 可逆），NPUGraph 预热严格使用全零 dummy 输入且正式请求零新捕获。
-- **当前主线（`R53`，基于已获官方 `65.237143 分` / `208.58 s` / `CLIPScore=0.389787` 的 `R44b` 演进）**：开发机 `Ascend910_9382` 单核 `taskset -c 0` 纯 `bash start.sh` 双场认证 Standard `1+15` = **`166.055 s`（`11.070 s/img`）**、15-Distinct `1+15` = **`165.418 s`（`11.028 s/img`）**，`265 passed, 0 failed`，`zh4k-001 PSNR = 20.900 dB`、`zh4k-002 PSNR = 24.849 dB`，`16/16` 唯一 `50,339,652 B` 无损 PNG。
-
-历史实验记录：[单图权重放置实验](experiments/v08/README.md)、[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)、[v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 与 [v0.4 并发实验](experiments/README.md)。
+**候选分支 `release/candidate-r55`**，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -40,6 +35,16 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 - 脚本只启动服务。性能评测和精度评测由外部官方脚本执行，不在启动阶段发出推理请求。
 
 ## 实现与精度
+
+### R55 双 die 默认路径与复核（规则 II.1–II.4，#279 第 7 项）
+
+1. **权重与精度**。使用官方权重。BF16 象限与 NZ 布局均可逐位还原，矩阵乘使用 BF16/FP16 输入和 FP32 累加，保留原模型的 FP32 投影。无量化或有损权重。浮点运算顺序变化可能影响舍入。
+2. **完整计算与隔离**。每图执行 6 步、全部 50 层及所有有效 token 的稠密注意力。沿用 R52 的逐图半区边界与尾行处理，不剪枝、不跳步、不跨请求复用特征或结果。
+3. **R55b 通信与核数**。`tp_overlap.py` 的双图 PeerHBM 默认分块参数为 OUT 16、FC2 14。QKV、M25、FA 调度及向量核预算通过 `get_device_limit()` 限定可用核数，查询失败时采用硬件核数。FA 原生发射与共享工作区仍按硬件上限分配。侧流在主流事件后写入，主流等待完成事件再复用缓冲区。
+4. **M50b/M51 投影**。`m9_fc1.cpp` 的 FC1_APRE 融合分支使用 `MmadAtlasA2Preload<true>`。M25 仅在 FC2（K=7168）且可用 AIC 不超过 20 时预取并按分块交替遍历 N 方向（蛇形 L2 访问）。其余 FC2 及所有 OUT（K=3584）使用 Pingpong。
+5. **M49 解码与构建**。在 20/24 AIC 上，VAE OUT 可直接读取连续 BNSD 注意力输出，NZ 格式的 QKV、W1 和 W2 按核数选择分块。`plugin/vae_build.sh` 优先调用 `$root/aarch64-linux/bin/bisheng`，该文件不可执行时从 PATH 查找编译器。启动器编译五个扩展，推理进程只加载。
+6. **图捕获与后处理**。预热时用全零输入捕获 Qwen 四个序列桶和 VAE 32 块解码图，每次重放覆盖输入。`fast_json._workers()` 按 CPU 亲和性及 cgroup 配额选择线程，支持嵌套 cgroup v2。默认三图合批时，1–2、3–5、6–16 个可用 CPU 分别使用 1、2、3 个线程。单线程默认等待窗口 400 ms，多线程为 0 ms，输出无损 PNG。
+7. **复现**。服务与客户端分别在同一组 CPU（0 或 0–15）上运行。按上文启动，先预热一张 4K 图片，再以并发 5 发送 15 个不同请求。核对 16 张 PNG、参考图 PSNR、分阶段 HBM、后处理线程数和等待窗口，以及正式阶段 Qwen 与 VAE 新增捕获数均为零。
 
 ### R53 双 die 默认路径（规则 II.1–II.4，#279 第 7 项）
 

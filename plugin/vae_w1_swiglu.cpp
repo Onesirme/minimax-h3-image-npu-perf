@@ -105,7 +105,9 @@ extern "C" int vae_aic() {
 }
 using Ptr = uint8_t*;
 extern "C" void vae_w1(int n, void* stream, Ptr x, Ptr w, Ptr bias, Ptr y, Ptr ws, int rows, int variant) {
-    if (variant == 1)
+    if (variant == 4)
+        VaeW1::H3VaeW1SwiGLU<1, 128, 256><<<n, nullptr, stream>>>(x, w, bias, y, ws, rows);
+    else if (variant == 1)
         VaeW1::H3VaeW1SwiGLU<5, 128, 256><<<n, nullptr, stream>>>(x, w, bias, y, ws, rows);
     else if (variant == 3)
         VaeW1::H3VaeW1SwiGLU<4, 128, 256, 1><<<n, nullptr, stream>>>(x, w, bias, y, ws, rows);

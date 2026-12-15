@@ -336,7 +336,9 @@ def install_mm(layer):
     lib = load()
     if lib is None or not hasattr(lib, 'launch_mm'):
         return False
-    cores = lib.cores()
+    # Resolve the device limit once for this layer, outside the chunk loop.
+    from ascendc_runtime import clamp_cores
+    cores = clamp_cores(lib.cores(), w.device, 'cube_core_num')
     if cores <= 0:
         return False
     n, k = w.shape
@@ -345,8 +347,17 @@ def install_mm(layer):
     layer._h3_m25_nz = True
     layer._h3_m25_shape = (n, k)
 
+    # Only the order of independent output tiles changes between chunks.
+    flip = 0
+
     def mm_into(x_sl, out_sl):
-        lib.launch_mm((x_sl, w, out_sl), len(x_sl), k)
+        nonlocal flip
+        rows = len(x_sl)
+        if rows < 1024:
+            flip = 0
+        lib.launch_mm((x_sl, w, out_sl), rows, k, cores, flip)
+        if rows >= 1024:
+            flip ^= 1
 
     layer._h3_m25_mm = mm_into
     layer._h3_m25_unpack = lambda: unpack_nz(w)

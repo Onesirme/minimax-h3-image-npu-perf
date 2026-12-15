@@ -90,9 +90,23 @@ def load(build=False):
         return None
 
 
-def aiv_count():
+def clamp_cores(count, dev, key):
+    """Limit the hardware count to the current device quota when available."""
+    import torch
+    try:
+        if not isinstance(dev, int):
+            dev = getattr(dev, "index", None)
+        if dev is None:
+            dev = torch.npu.current_device()
+        limit = int(torch.npu.get_device_limit(dev)[key])
+    except Exception:
+        return count
+    return min(count, limit) if limit > 0 else count
+
+
+def aiv_count(dev=None):
     lib = load()
-    return 0 if lib is None else int(lib.aiv())
+    return 0 if lib is None else clamp_cores(int(lib.aiv()), dev, "vector_core_num")
 
 
 def run(name, tensors, *params, cores=None):
@@ -120,7 +134,7 @@ def run(name, tensors, *params, cores=None):
         params += tuple(tensors[j].stride(0) for j in strided)
     if name == "pack" and tensors[-1].dtype != torch.float16:
         return False
-    full_cores = lib.aiv()
+    full_cores = clamp_cores(lib.aiv(), tensors[0].device, "vector_core_num")
     if full_cores <= 0:
         return False
     cores = full_cores if cores is None else max(1, min(int(cores), full_cores))

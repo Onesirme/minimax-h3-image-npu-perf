@@ -108,15 +108,23 @@ class VaeOps:
         self.use_out = os.getenv("H3_VAE_OUT_RESSCALE", "1") == "1"
         self.use_w2 = os.getenv("H3_VAE_W2_RESSCALE", "1") == "1"
         self._logged_proj = set()
+        self.tuned = self.cubes in (20, 24)
+
+    @property
+    def bnsd_out(self):
+        return self.tuned and self.use_out
 
     def proj_scale(self, a, packed, bias, x, scale):
+        heads = a.ndim == 4
+        variant = 2 if heads else int(self.tuned and self.cubes == 20 and a.size(-1) == 4096)
         result = torch.empty_like(x)
         scratch = x.new_empty((self.cubes, 2, 128, 256))
-        self.lib.queued_proj_scale(self.cubes, (a, packed, bias, x, scale, result, scratch))
-        if a.size(-1) not in self._logged_proj:
-            name = "OUT" if a.size(-1) == 1024 else "W2"
+        self.lib.queued_proj_scale(self.cubes, (a, packed, bias, x, scale, result, scratch), variant)
+        width = 1024 if heads else a.size(-1)
+        if width not in self._logged_proj:
+            name = "OUT" if width == 1024 else "W2"
             print(f"[H3] VAE AscendC {name}+ResScale active (aic={self.cubes})", flush=True)
-            self._logged_proj.add(a.size(-1))
+            self._logged_proj.add(width)
         return result
 
     def rms_only(self, x, weight):
@@ -124,7 +132,9 @@ class VaeOps:
         self.lib.queued_rms_only(self.cores, (x, weight, norm))
         return norm
 
-    def qkv_pack(self, x, packed, bias, cos, sin, variant=0):
+    def qkv_pack(self, x, packed, bias, cos, sin, variant=None):
+        if variant is None:
+            variant = 3 if self.tuned else 0
         out = tuple(x.new_empty((x.size(0), 16, x.size(1), 64)) for _ in range(3))
         scratch = x.new_empty((self.cubes, 2, 128, 128))
         self.lib.queued_qkv(self.cubes, (x, packed, bias, cos, sin, *out, scratch), variant)
@@ -133,7 +143,9 @@ class VaeOps:
             self._logged_qkv = True
         return out
 
-    def w1_swiglu(self, x, packed, bias, variant=0):
+    def w1_swiglu(self, x, packed, bias, variant=None):
+        if variant is None:
+            variant = 4 if self.tuned else 0
         result = x.new_empty((*x.shape[:-1], 4096))
         scratch = x.new_empty((self.cubes, 2, 128, 256))
         self.lib.queued_w1(self.cubes, (x, packed, bias, result, scratch), variant)

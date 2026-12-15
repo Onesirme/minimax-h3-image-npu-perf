@@ -16,7 +16,7 @@ static PyObject* core_count(PyObject*, PyObject*) {
     return PyLong_FromLong(vae_aiv());
 }
 
-extern "C" void vae_proj_scale(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int);
+extern "C" void vae_proj_scale(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int, int);
 extern "C" void vae_rms_only(int, void*, Ptr, Ptr, Ptr, int);
 extern "C" int vae_aic();
 extern "C" void vae_w1(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, int, int);
@@ -51,15 +51,17 @@ static PyObject* queued(PyObject*, PyObject* args) {
         auto stream = current.stream(false);
         TORCH_CHECK(t[0].numel() > 0 && t[0].numel() <= INT_MAX, "invalid VAE input size");
         if constexpr (Proj) {
-            TORCH_CHECK(t[0].dim() == 3, "invalid VAE projection input rank");
-            int batch = t[0].size(0), seq = t[0].size(1), k = t[0].size(2);
+            const bool heads = option == 2;
+            TORCH_CHECK(heads ? (t[0].dim() == 4 && t[0].size(1) == 16 && t[0].size(3) == 64)
+                              : t[0].dim() == 3, "invalid VAE projection input rank");
+            int batch = t[0].size(0), seq = t[0].size(heads ? 2 : 1), k = heads ? 1024 : t[0].size(2);
             TORCH_CHECK(batch <= 32 && (seq == 261 || seq == 256) && (k == 1024 || k == 4096)
                         && t[1].sizes().equals({k / 16, 64, 16, 16})
                         && t[2].sizes().equals({1024}) && t[4].sizes().equals({1024})
                         && t[3].sizes().equals({batch, seq, 1024}) && t[5].sizes() == t[3].sizes()
                         && t[6].numel() >= cores * 2 * 128 * 256, "invalid VAE projection tensors");
             OpCommand::RunOpApi("H3VaeProjResScale", [=]() -> int {
-                vae_proj_scale(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], batch * seq, k);
+                vae_proj_scale(cores, stream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], batch * seq, k, seq, option);
                 return 0;
             });
         } else if constexpr (RmsOnly) {
