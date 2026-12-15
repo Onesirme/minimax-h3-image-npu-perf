@@ -5,6 +5,7 @@
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/kernel/matmul_activation.hpp"
 #include "tiling/platform/platform_ascendc.h"
+#include "acl/acl_rt.h"
 
 using namespace Catlass;
 using B = bfloat16_t;
@@ -827,12 +828,36 @@ __global__ __aicore__ void fc1_tail_swiglu_nz(
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
+static int device_cores(int hardware, aclrtDevResLimitType type) {
+    int32_t device;
+    uint32_t limit;
+    if (aclrtGetDevice(&device) == ACL_SUCCESS &&
+        aclrtGetDeviceResLimit(device, type, &limit) == ACL_SUCCESS &&
+        limit > 0 && limit < static_cast<uint32_t>(hardware))
+        return static_cast<int>(limit);
+    return hardware;
+}
+
+static int hw_aic() {
+    static const int count = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    return count;
+}
+static int hw_aiv() {
+    static const int count = platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
+    return count;
+}
+
 extern "C" int m9cores() {
-    return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
+    return device_cores(hw_aic(), ACL_RT_DEV_RES_CUBE_CORE);
 }
 extern "C" int m9aiv() {
-    return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAiv();
+    return device_cores(hw_aiv(), ACL_RT_DEV_RES_VECTOR_CORE);
 }
+
+static constexpr int launch_cores(int requested, int available) {
+    return requested > 0 && requested < available ? requested : available;
+}
+
 extern "C" int m9(void* stream,uint8_t* x,uint8_t* w,uint8_t* y,uint8_t* ws,uint32_t m,int nz) {
     int cores=m9cores();
     if(nz==2) fc1<layout::nZ,512,512><<<cores,0,stream>>>(x,w,y,ws,m);
@@ -842,7 +867,8 @@ extern "C" int m9(void* stream,uint8_t* x,uint8_t* w,uint8_t* y,uint8_t* ws,uint
 }
 extern "C" int m9mm_ex(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k,
                        int cores, int flip) {
-    if (cores <= 0) cores = m9cores();
+    if (cores > 0) cores = launch_cores(cores, hw_aic());
+    else cores = launch_cores(cores, m9cores());
     if (k == 3584)
         gemm_aic_nz<3584, 5376, 3><<<cores, 0, stream>>>(x, w, y, m, false);
     else if (k == 7168 && cores <= 20)
@@ -851,43 +877,49 @@ extern "C" int m9mm_ex(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_
         gemm_aic_nz<7168, 5376, 3, false><<<cores, 0, stream>>>(x, w, y, m, false);
     return 0;
 }
-extern "C" int m9mm(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k) {
-    return m9mm_ex(stream, x, w, y, m, k, 0, 0);
+extern "C" int m9mm(void* stream, uint8_t* x, uint8_t* w, uint8_t* y, uint32_t m, uint32_t k,
+                    int cores = 0) {
+    return m9mm_ex(stream, x, w, y, m, k, cores, 0);
 }
 extern "C" int m9_strassen_bpre(void* stream, uint8_t* w_quads, uint8_t* ws_b, int cores) {
-    if (cores <= 0) cores = m9aiv();
+    if (cores > 0) cores = launch_cores(cores, hw_aiv());
+    else cores = launch_cores(cores, m9aiv());
     fc1_bpre_wino<<<cores, 0, stream>>>(w_quads, ws_b);
     return 0;
 }
 extern "C" int m9_strassen_apre(void* stream, uint8_t* x, uint8_t* ws_a,
                                 uint32_t cap_hm, uint32_t src_row, uint32_t dst_row, uint32_t hm, int cores,
                                 uint32_t row_begin, uint32_t row_count, uint32_t total) {
-    if (cores <= 0) cores = m9aiv();
+    if (cores > 0) cores = launch_cores(cores, hw_aiv());
+    else cores = launch_cores(cores, m9aiv());
     fc1_apre_wino_span<<<cores, 0, stream>>>(x, ws_a, cap_hm, src_row, dst_row, hm, row_begin, row_count, total);
     return 0;
 }
 extern "C" int m9_strassen_fc1(void* stream, uint8_t* x, uint8_t* ws_a, uint8_t* w_quads, uint8_t* ws_b,
                                uint8_t* y, uint8_t* ws, uint8_t* c_save, uint32_t cap_hm,
                                uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores, uint32_t n0, uint32_t n1, uint32_t n2) {
-    if (cores <= 0) cores = m9cores();
+    if (cores > 0) cores = launch_cores(cores, hw_aic());
+    else cores = launch_cores(cores, m9cores());
     if (cores <= 20)
         strassen_fc1_swiglu_spans<2, 6><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, nullptr, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     else
-        strassen_fc1_swiglu_spans<2, 3><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, nullptr, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
+        strassen_fc1_swiglu_spans<2, 5><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, nullptr, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     return 0;
 }
 extern "C" int m9_strassen_fc1_apre(void* stream, uint8_t* x, uint8_t* ws_a, uint8_t* w_quads, uint8_t* ws_b,
                                uint8_t* y, uint8_t* ws, uint8_t* c_save, uint8_t* ws_a_fc2, uint32_t cap_hm,
                                uint32_t s0, uint32_t hm0, uint32_t s1, uint32_t hm1, uint32_t s2, uint32_t hm2, int cores, uint32_t n0, uint32_t n1, uint32_t n2) {
-    if (cores <= 0) cores = m9cores();
+    if (cores > 0) cores = launch_cores(cores, hw_aic());
+    else cores = launch_cores(cores, m9cores());
     if (cores <= 20)
         strassen_fc1_swiglu_spans<2, 6, true><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, ws_a_fc2, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     else
-        strassen_fc1_swiglu_spans<2, 3, true><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, ws_a_fc2, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
+        strassen_fc1_swiglu_spans<2, 5, true><<<cores, 0, stream>>>(x, ws_a, w_quads, ws_b, y, ws, c_save, ws_a_fc2, cap_hm, s0, hm0, s1, hm1, s2, hm2, n0, n1, n2);
     return 0;
 }
 extern "C" int m9_fc1_tail(void* stream, uint8_t* x, uint8_t* w_quads, uint8_t* y, uint8_t* ws, uint32_t m_rows, int cores) {
-    if (cores <= 0) cores = m9cores();
+    if (cores > 0) cores = launch_cores(cores, hw_aic());
+    else cores = launch_cores(cores, m9cores());
     fc1_tail_swiglu_nz<<<cores, 0, stream>>>(x, w_quads, y, ws, m_rows);
     return 0;
 }

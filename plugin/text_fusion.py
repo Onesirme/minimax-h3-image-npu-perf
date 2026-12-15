@@ -78,11 +78,13 @@ def precapture_text_graphs(pipeline):
 
     device = ctx.loc_bufs[0].device
     # Use the normal graph path and stream. Each layer consumes two peer slots.
-    for length in (128, 256, 384, 512):
-        if 3 * length * 5120 > ctx.loc_bufs[0].numel():
-            break
-        embeds = torch.zeros((3, length, 5120), dtype=torch.bfloat16, device=device)
-        positions = torch.arange(length, device=device).view(1, 1, -1).expand(3, 3, -1)
+    # Older graph installers advertised only the three-request buckets.
+    buckets = getattr(model, "_h3_text_buckets", ((3, 128), (3, 256), (3, 384), (3, 512)))
+    for batch, length in buckets:
+        if batch * length * 5120 > ctx.loc_bufs[0].numel():
+            continue
+        embeds = torch.zeros((batch, length, 5120), dtype=torch.bfloat16, device=device)
+        positions = torch.arange(length, device=device).view(1, 1, -1).expand(3, batch, -1)
         model(embeds, positions)
     model._h3_text_precaptured = True
 
@@ -215,9 +217,9 @@ def install_text_fusion(pipeline):
             key = (inputs_embeds.device, stream_id, b_pad, s_pad)
             entry = graph_cache.get(key)
             if entry is None:
-                st_h = h_in.clone()
-                st_c = cos.clone()
-                st_s = sin.clone()
+                st_h = torch.zeros_like(h_in)
+                st_c = torch.zeros_like(cos)
+                st_s = torch.zeros_like(sin)
                 graph = torch.npu.NPUGraph()
                 if pool is None:
                     pool = torch.npu.graph_pool_handle()
@@ -232,14 +234,15 @@ def install_text_fusion(pipeline):
                 print(f"[H3] Qwen3-VL NPUGraph captured shape=({b_pad}, {s_pad}) layers={len(layers)}", flush=True)
             else:
                 graph, st_h, st_c, st_s, st_out = entry
-                st_h.copy_(h_in)
-                st_c.copy_(cos)
-                st_s.copy_(sin)
+            st_h.copy_(h_in)
+            st_c.copy_(cos)
+            st_s.copy_(sin)
             graph.replay()
             return st_out[:bsz, :seqlen].clone()
 
         model.forward = model_fwd
         model._h3_text_graph = True
+        model._h3_text_buckets = ((3, 128), (3, 256), (3, 384), (3, 512), (1, 128), (1, 256))
 
     model._h3_text_fused = True
     print(f"[H3] text_fusion installed: attn={fused_attn} mlp={fused_mlp} (fused QKV + GateUp + npu_swiglu)", flush=True)

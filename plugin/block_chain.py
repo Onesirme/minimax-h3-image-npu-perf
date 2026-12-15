@@ -76,7 +76,8 @@ def _boundary(lib, x, norm, shift, scale, idx, gate=None, branch=None):
     y = torch.empty_like(x, dtype=torch.float32 if final else x.dtype)
     tensors = (x, gate if final else shift, branch if final else x, norm.weight,
                shift, scale, idx, y)
-    cores = min(lib.aiv(), torch.npu.get_device_limit(x.device.index)["vector_core_num"])
+    from ascendc_runtime import clamp_cores
+    cores = clamp_cores(lib.aiv(), x.device, "vector_core_num")
     lib.queued_boundary_norm(cores, tensors, norm.variance_epsilon, final)
     if final not in _logged_boundaries:
         stage = "final_norm/mod/PDD" if final else "AdaLN"

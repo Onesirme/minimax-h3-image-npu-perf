@@ -1176,8 +1176,9 @@ extern "C" int m10cores() {
     return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 }
 extern "C" int m10(void* stream, uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* y, uint8_t* ws,
-                   int s, int stride_s, int heads, int w) {
-    int cores = m10cores();
+                   int s, int stride_s, int heads, int w, int requested = 0) {
+    const int hardware = m10cores();
+    const int cores = requested > 0 && requested < hardware ? requested : hardware;
     if (w == 35124 && s > 512) m14::m22_3q_cont<512, half><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
     else if (w == 35123 || w == 35124) m14::m14_3q<512, half><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
     else if (w == 5512) m12d_2q_pp<512, B, true><<<cores, 0, stream>>>(q, k, v, y, ws, s, stride_s, heads);
@@ -1187,7 +1188,7 @@ extern "C" int m10(void* stream, uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* y,
 }
 
 extern "C" int m10_batch(void* stream, const uint64_t* ptrs, const uint32_t* sizes,
-                         uint8_t* ws, uint32_t count, uint32_t heads) {
+                         uint8_t* ws, uint32_t count, uint32_t heads, int requested = 0) {
     m14::Documents docs{};
     docs.count = count;
     docs.heads = heads;
@@ -1199,7 +1200,8 @@ extern "C" int m10_batch(void* stream, const uint64_t* ptrs, const uint32_t* siz
                        s, stride, total, (s + 383) / 384, (s + 511) / 512};
         docs.groups += heads * docs.doc[b].nq;
     }
-    const int cores = m10cores();
+    const int hardware = m10cores();
+    const int cores = requested > 0 && requested < hardware ? requested : hardware;
     if (cores <= 0 || docs.groups / cores + 3 > 512) return -1;
     m14::m22_3q_cont_batch<512, half><<<cores, 0, stream>>>(docs, ws);
     return 0;

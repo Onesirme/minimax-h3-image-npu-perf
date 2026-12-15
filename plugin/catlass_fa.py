@@ -52,7 +52,7 @@ def load(build=False):
                                 H3_TORCH_DIR=str(Path(torch.__file__).resolve().parent),
                                 H3_TORCH_NPU_DIR=str(Path(torch_npu.__file__).resolve().parent),
                             ),
-                            timeout=180,
+                            timeout=360,
                         )
                         os.replace(stage, bundle)
         import torch
@@ -69,7 +69,7 @@ def load(build=False):
 
 def _core_counts(lib, dev):
     from ascendc_runtime import clamp_cores
-    # The native M12 launcher sizes its grid independently of the Python schedule.
+    # Keep workspace capacity at the hardware bound and limit only the launch grid.
     hardware = lib.cores()
     return hardware, clamp_cores(hardware, dev, "cube_core_num")
 
@@ -84,14 +84,18 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
     heads = q.shape[1]
     dev = q.device
     hardware, cores = _core_counts(lib, dev)
+    if cores <= 0:
+        return False
     ws = _ws.get(dev)
     mode = int(os.getenv("H3_M12_MODE", "35124"))
+    if mode == 35124 and heads * ((used + 383) // 384) // cores + 3 > 256:
+        return False
     q_blocks, slots = (3, 4) if mode in (35123, 35124) else (2, 3)
     need = hardware * slots * q_blocks * 128 * (4 * 512 + 4 * 128)
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws
-    lib.launch((q, k, v_fp16, out_bsnd, ws), int(used), int(stride_s), int(heads), mode)
+    lib.launch((q, k, v_fp16, out_bsnd, ws), int(used), int(stride_s), int(heads), mode, cores)
     if (used, stride_s, mode) not in _seen:
         print(f"[H3] M12 FA active used={used} stride={stride_s} heads={heads} cores={cores} mode={mode}", flush=True)
         _seen.add((used, stride_s, mode))
@@ -123,6 +127,8 @@ def run_bsnd_batch(groups, out_bsnd, requests):
         groups_3q += heads * ((used + 383) // 384)
         offset += total
     hardware, cores = _core_counts(lib, dev)
+    if cores <= 0:
+        return False
     if (len(docs) == 1 or len(docs) > 4 or os.getenv("H3_M12_MODE", "35124") != "35124"
             or any(not 512 < r[1] <= 32768 for r in requests)
             or heads > 64 or groups_3q // cores + 3 > 512):
@@ -137,7 +143,7 @@ def run_bsnd_batch(groups, out_bsnd, requests):
     if ws is None or ws.numel() < need:
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws
-    lib.launch_batch(tuple(docs), ws, heads)
+    lib.launch_batch(tuple(docs), ws, heads, cores)
     if "batch" not in _seen:
         print(f"[H3] M12 FA batch active docs={len(docs)} heads={heads} cores={cores}", flush=True)
         _seen.add("batch")

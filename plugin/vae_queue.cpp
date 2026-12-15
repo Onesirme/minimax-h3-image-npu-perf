@@ -19,20 +19,22 @@ static PyObject* core_count(PyObject*, PyObject*) {
 extern "C" void vae_proj_scale(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int, int);
 extern "C" void vae_rms_only(int, void*, Ptr, Ptr, Ptr, int);
 extern "C" int vae_aic();
+extern "C" void vae_fa261(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, int, int);
 extern "C" void vae_w1(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, int, int);
 extern "C" void vae_qkv(int, void*, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, int, int, int);
 static PyObject* cube_count(PyObject*, PyObject*) {
     return PyLong_FromLong(vae_aic());
 }
 
-template<bool Pack, bool W1 = false, bool Qkv = false, bool Proj = false, bool RmsOnly = false>
+template<bool Pack, bool W1 = false, bool Qkv = false, bool Proj = false, bool RmsOnly = false,
+         bool FA = false>
 static PyObject* queued(PyObject*, PyObject* args) {
     int cores, option = 0;
     PyObject* tensors;
     if (!PyArg_ParseTuple(args, "iO|i", &cores, &tensors, &option)) return nullptr;
     try {
-        constexpr bool cube = W1 || Qkv || Proj;
-        constexpr int count = Proj ? 7 : RmsOnly ? 3 : Qkv ? 9 : W1 ? 5 : 6;
+        constexpr bool cube = W1 || Qkv || Proj || FA;
+        constexpr int count = Proj ? 7 : RmsOnly ? 3 : Qkv ? 9 : (W1 || FA) ? 5 : 6;
         TORCH_CHECK(cores > 0 && cores <= (cube ? vae_aic() : vae_aiv()) && PyTuple_Check(tensors)
                     && PyTuple_GET_SIZE(tensors) == count, "invalid VAE launch");
         std::array<at::Tensor, count> t;
@@ -44,13 +46,29 @@ static PyObject* queued(PyObject*, PyObject* args) {
             t[i] = THPVariable_Unpack(obj);
             TORCH_CHECK(t[i].device().type() == c10::DeviceType::PrivateUse1
                         && t[i].device().index() == current.device_index()
-                        && t[i].is_contiguous() && t[i].scalar_type() == (cube && i == 2 ? at::kFloat : at::kBFloat16),
+                        && t[i].is_contiguous() && t[i].scalar_type() == (FA && i == 4 ? at::kHalf :
+                            cube && !FA && i == 2 ? at::kFloat : at::kBFloat16),
                         "invalid VAE type or layout on current NPU");
             p[i] = static_cast<Ptr>(t[i].data_ptr());
         }
         auto stream = current.stream(false);
         TORCH_CHECK(t[0].numel() > 0 && t[0].numel() <= INT_MAX, "invalid VAE input size");
-        if constexpr (Proj) {
+        if constexpr (FA) {
+            TORCH_CHECK(t[0].dim() == 4 && t[0].size(1) == 16 && t[0].size(3) == 64,
+                        "expected VAE BNSD attention inputs");
+            int batch = t[0].size(0), seq = t[0].size(2);
+            int pad = (seq + 15) / 16 * 16;
+            TORCH_CHECK(((batch >= 1 && batch <= 3) || batch == 8 || batch == 28 || batch == 29 || batch == 32) &&
+                        (seq == 256 || seq == 261) &&
+                        t[4].numel() >= 3 * cores * (2 * pad * pad + seq * 64),
+                        "invalid VAE attention shape or scratch");
+            for (int j = 1; j <= 3; ++j)
+                TORCH_CHECK(t[j].sizes() == t[0].sizes(), "VAE attention tensor mismatch");
+            OpCommand::RunOpApi("H3VaeFA261", [=]() -> int {
+                vae_fa261(cores, stream, p[0], p[1], p[2], p[3], p[4], batch * 16, seq);
+                return 0;
+            });
+        } else if constexpr (Proj) {
             const bool heads = option == 2;
             TORCH_CHECK(heads ? (t[0].dim() == 4 && t[0].size(1) == 16 && t[0].size(3) == 64)
                               : t[0].dim() == 3, "invalid VAE projection input rank");
@@ -131,6 +149,7 @@ static PyObject* queued(PyObject*, PyObject* args) {
 }
 
 static PyMethodDef methods[] = {
+    {"queued_fa261", queued<false, false, false, false, false, true>, METH_VARARGS, nullptr},
     {"queued_proj_scale", queued<false, false, false, true>, METH_VARARGS, nullptr},
     {"queued_rms_only", queued<false, false, false, false, true>, METH_VARARGS, nullptr},
     {"queued_qkv", queued<false, false, true>, METH_VARARGS, nullptr},

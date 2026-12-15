@@ -450,10 +450,11 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
     using Row = layout::RowMajor;
     using AType = Gemm::GemmType<B, Row>;
     using BType = Gemm::GemmType<B, layout::nZ>;
-    using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
+    using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Preload<true>,
         GemmShape<M0, N0, 256>, GemmShape<M0, N0, 64>, AType, BType, AType>;
     using Sched = Gemm::Block::GemmIdentityBlockSwizzle<SW, 0>;
 
+    constexpr uint32_t Slots = 4;  // Even flags signal ready, odd flags release the slot.
     constexpr uint32_t HK = 2688, HN = 5376, FULL_K = 5376;
     constexpr uint64_t QELEMS = 2688ULL * 5376ULL;
     constexpr uint32_t N_TILES_TOT = HN / N0;
@@ -536,24 +537,26 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
                 uint64_t pre_off = (uint64_t)r_global * HK;
                 auto off_b = lb.GetOffset(MatrixCoord{0, col0 + coord.n() * N0});
 
-                #define EMIT_S(A_src, a_off, la, B_src) do { \
-                    if (step >= 2) CrossCoreWaitFlag(1); \
-                    mm((A_src)[(a_off)], (la), (B_src)[off_b], lb, scratch[(2 * core + (step & 1)) * TileElems], lc, shape); \
-                    CrossCoreSetFlag<2, PIPE_FIX>(0); \
+                // Preload only within runs with identical A stride and shape.
+                #define EMIT_S(A, off, la, Bsrc, An, nextoff, Bn, first, more) do { \
+                    if (step >= Slots) CrossCoreWaitFlag(1+2*(step%Slots)); \
+                    auto dst = scratch[(Slots * core + step % Slots) * TileElems]; \
+                    mm(A[off], la, Bsrc[off_b], lb, dst, lc, An[nextoff], Bn[off_b], \
+                       shape, shape, first, more); \
+                    CrossCoreSetFlag<2, PIPE_FIX>(2*(step%Slots)); \
                     ++step; \
                 } while(0)
-                EMIT_S(ga, raw_top, la_raw, gb0);
-                EMIT_S(ga, raw_top + HK, la_raw, gb2);
-                EMIT_S(gs2, pre_off, la_pre, gs3);
-                EMIT_S(gs1, pre_off, la_pre, gb10);
-                EMIT_S(ga1s2, pre_off, la_pre, gb3);
-                EMIT_S(ga02, pre_off, la_pre, gb31);
+                EMIT_S(ga, raw_top, la_raw, gb0, ga, raw_top+HK, gb2, true, true);
+                EMIT_S(ga, raw_top+HK, la_raw, gb2, ga, raw_top+HK, gb2, false, false);
+                EMIT_S(gs2, pre_off, la_pre, gs3, gs1, pre_off, gb10, true, true);
+                EMIT_S(gs1, pre_off, la_pre, gb10, ga1s2, pre_off, gb3, false, true);
+                EMIT_S(ga1s2, pre_off, la_pre, gb3, ga02, pre_off, gb31, false, true);
+                EMIT_S(ga02, pre_off, la_pre, gb31, ga02, pre_off, gb31, false, false);
                 if (bot_m) {
                     shape = GemmCoord{bot_m, shape.n(), HK};
-                    EMIT_S(ga, raw_bot + HK, la_raw, gs3b2);
+                    EMIT_S(ga, raw_bot+HK, la_raw, gs3b2, ga, raw_bot+HK, gs3b2, true, false);
                 } else {
-                    // For a fully virtual lower tile, its s1 plane is zero.
-                    EMIT_S(gs1, pre_off, la_pre, gs3b2);
+                    EMIT_S(gs1, pre_off, la_pre, gs3b2, gs1, pre_off, gs3b2, true, false);
                 }
                 #undef EMIT_S
             }
@@ -587,11 +590,11 @@ __global__ __aicore__ void strassen_qkv_pack_spans(
                 uint32_t tile = nt0 + coord.n(), part = tile / 7, head = (tile % 7)*2 + sub;
 
                 #define LOAD_S() do { \
-                    auto src = scratch[(2 * core + (step & 1)) * TileElems + sub * D]; \
-                    CrossCoreWaitFlag(0); \
+                    auto src = scratch[(Slots * core + step % Slots) * TileElems + sub * D]; \
+                    CrossCoreWaitFlag(2*(step%Slots)); \
                     DataCopy(recv, src, DataCopyParams{128,8,8,0}); \
                     SetFlag<HardEvent::MTE2_V>(0); \
-                    if (step + 2 < total_steps) CrossCoreSetFlag<2, PIPE_MTE2>(1); \
+                    if (step + Slots < total_steps) CrossCoreSetFlag<2, PIPE_MTE2>(1+2*(step%Slots)); \
                     WaitFlag<HardEvent::MTE2_V>(0); \
                     ++step; \
                 } while(0)

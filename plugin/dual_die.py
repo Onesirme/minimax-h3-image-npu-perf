@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from step_fast import finish_wave
 from vae_split import split_linear_decode
 
 
@@ -141,11 +142,11 @@ def prepare_dit_layout(pipeline):
 
     @wraps(original)
     def denoise(self, *args, **kwargs):
-        ensure_layout(self)
-        result = original(self, *args, **kwargs)
-        table = getattr(self, "_h3_table", None)
-        if table is not None:
-            table.finish()
+        try:
+            ensure_layout(self)
+            result = original(self, *args, **kwargs)
+        finally:
+            finish_wave(self)
         from tp_overlap import maybe_trim_reserved
         maybe_trim_reserved(getattr(self, "_dit_rank", -1), "post_denoise", limit_gib=52.0)
         from text_fusion import precapture_text_graphs

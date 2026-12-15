@@ -1,4 +1,5 @@
 """Optional AscendC launchers. Only the launcher builds the shared object."""
+from functools import wraps
 import importlib.util
 import sysconfig
 from ctypes import c_float
@@ -24,7 +25,9 @@ def load(build=False):
         return _lib
     try:
         root = Path(os.getenv("ASCEND_HOME_PATH") or "/usr/local/Ascend/cann-9.2.1").resolve()
-        compiler = shutil.which("bisheng") or root / "aarch64-linux/bin/bisheng"
+        compiler = root / "aarch64-linux/bin/bisheng"
+        if not os.access(compiler, os.X_OK):
+            compiler = shutil.which("bisheng") or compiler
         if not os.access(compiler, os.X_OK):
             raise FileNotFoundError(compiler)
         src = Path(__file__).with_name("ascendc_ops.cpp")
@@ -41,20 +44,21 @@ def load(build=False):
         so = bundle / "_h3_ascendc_ext.so"
         if build and not so.exists():
             cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-            deadline = time.monotonic() + 120
+            lock_deadline = time.monotonic() + 360
             with bundle.with_suffix(".lock").open("a") as lock:
                 while True:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
-                        if time.monotonic() >= deadline:
+                        if time.monotonic() >= lock_deadline:
                             raise TimeoutError
                         time.sleep(.05)
                 if not so.exists():
                     with tempfile.TemporaryDirectory(dir=cache) as d:
                         staging = Path(d) / "bundle"
                         staging.mkdir()
+                        deadline = time.monotonic() + 360
                         tmp = staging / "ops.so"
                         subprocess.run([compiler, "-x", "asc", "--npu-arch=dav-2201",
                                         "-O3", "-std=c++17", "-fPIC", "-shared", src,
@@ -90,6 +94,38 @@ def load(build=False):
         return None
 
 
+_limit_cache = {}
+_limit_getter = None
+
+
+def _device_limit(npu, dev, key):
+    global _limit_getter
+    query = npu.get_device_limit
+    setter = getattr(npu, "set_device_limit", None)
+    if setter is None:
+        # Without a setter hook we cannot safely cache a mutable quota.
+        return int(query(dev)[key])
+    if query is not _limit_getter:
+        _limit_cache.clear()
+        _limit_getter = query
+    if getattr(setter, "_h3_limit_hook", False) is not True:
+        @wraps(setter)
+        def set_device_limit(*args, **kwargs):
+            try:
+                return setter(*args, **kwargs)
+            finally:
+                _limit_cache.clear()
+
+        set_device_limit._h3_limit_hook = True
+        npu.set_device_limit = set_device_limit
+
+    if (dev, key) not in _limit_cache:
+        limits = query(dev)
+        for name in ("cube_core_num", "vector_core_num"):
+            _limit_cache[dev, name] = int(limits.get(name, 0))
+    return _limit_cache[dev, key]
+
+
 def clamp_cores(count, dev, key):
     """Limit the hardware count to the current device quota when available."""
     import torch
@@ -98,7 +134,7 @@ def clamp_cores(count, dev, key):
             dev = getattr(dev, "index", None)
         if dev is None:
             dev = torch.npu.current_device()
-        limit = int(torch.npu.get_device_limit(dev)[key])
+        limit = _device_limit(torch.npu, dev, key)
     except Exception:
         return count
     return min(count, limit) if limit > 0 else count

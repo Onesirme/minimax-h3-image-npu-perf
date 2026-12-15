@@ -116,7 +116,12 @@ def _attention(attn, x, rope, project, ops=None, packed_qkv=None, defer_out=Fals
             ok = torch.empty_like(oq)
             _qk_bnsd[(batch * seq,)](q, k, rope[0], rope[1], oq, ok, seq, _EPS)
             ov = v.transpose(1, 2)
-    out = F.scaled_dot_product_attention(oq, ok, ov)
+    if (seq in (256, 261) and batch in (1, 2, 3, 8, 28, 29, 32)
+            and getattr(ops, "use_fa261", False) and packed_qkv is not None
+            and oq.is_contiguous() and ok.is_contiguous() and ov.is_contiguous()):
+        out = ops.fa261(oq, ok, ov)
+    else:
+        out = F.scaled_dot_product_attention(oq, ok, ov)
     if (defer_out and getattr(ops, "bnsd_out", False) and out.is_contiguous()
             and out.shape == (batch, 16, seq, 64)):
         return out

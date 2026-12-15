@@ -53,7 +53,8 @@ def test_one_launch(monkeypatch, lengths, cores):
     assert fa.run_bsnd_batch(groups, out, req)
     lib.launch.assert_not_called()
     lib.launch_batch.assert_called_once()
-    docs, ws, heads = lib.launch_batch.call_args.args
+    docs, ws, heads, grid = lib.launch_batch.call_args.args
+    assert grid == cores
     assert heads == HEADS and len(docs) == len(req)
     assert ws.numel() == cores * 4 * 3 * D * (4 * 512 + 4 * D)
     offset = 0
@@ -78,7 +79,7 @@ def test_sequential_fallback(monkeypatch, lengths):
     lib.launch_batch.assert_not_called()
     assert lib.launch.call_count == len(req)
     for call, (total, used, stride) in zip(lib.launch.call_args_list, req, strict=True):
-        assert call.args[1:] == (used, stride, HEADS, 35124)
+        assert call.args[1:] == (used, stride, HEADS, 35124, 20)
 
 
 @pytest.fixture(scope="module")
@@ -93,7 +94,7 @@ def limited_device():
     device.set_device(0)
     device.set_device_limit(0, cube_num=cores, vector_num=2 * cores)
     assert device.get_device_limit(0) == dict(cube_core_num=cores, vector_core_num=2 * cores)
-    assert _m12.cores() == cores
+    assert fa._core_counts(_m12, 0)[1] == cores
     return device, _m12
 
 

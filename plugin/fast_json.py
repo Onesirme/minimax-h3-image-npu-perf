@@ -128,26 +128,29 @@ def _cpu_quota(path):
 def _effective_cpus():
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     root = Path("/sys/fs/cgroup")
-    limit = _cpu_quota(root / "cpu.max")
-    if limit is None:
-        try:
-            for line in Path("/proc/self/cgroup").read_text().splitlines():
-                if line.startswith("0::/"):
-                    rel = Path(line[4:])
-                    if rel.parts and ".." not in rel.parts and not rel.is_absolute():
-                        limit = _cpu_quota(root / rel / "cpu.max")
-                    break
-        except OSError:
-            pass
-    if limit is None:
-        try:
-            quota = int((root / "cpu/cpu.cfs_quota_us").read_text())
-            period = int((root / "cpu/cpu.cfs_period_us").read_text())
-            if quota > 0 and period > 0:
-                limit = max(1, quota // period)
-        except (OSError, ValueError):
-            pass
-    return min(cpus, limit) if limit is not None else cpus
+    levels = [root]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::/"):
+                rel = Path(line[4:])
+                if not rel.is_absolute() and ".." not in rel.parts:
+                    for part in rel.parts:
+                        levels.append(levels[-1] / part)
+                break
+    except OSError:
+        pass
+    for level in levels:
+        limit = _cpu_quota(level / "cpu.max")
+        if limit is not None:
+            cpus = min(cpus, limit)
+    try:
+        quota = int((root / "cpu/cpu.cfs_quota_us").read_text())
+        period = int((root / "cpu/cpu.cfs_period_us").read_text())
+        if quota > 0 and period > 0:
+            cpus = min(cpus, max(1, quota // period))
+    except (OSError, ValueError):
+        pass
+    return cpus
 
 
 def _workers():

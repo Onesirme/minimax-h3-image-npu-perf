@@ -66,6 +66,20 @@ def _verify_partition(text_pos_cpu, img_pos_cpu, seq_len, *, allow_padding=False
     return t_spans, i_spans
 
 
+def _clear_state(state):
+    state.update(key=None, rope=None, text_embed=None, spans=None, active=False)
+
+
+def finish_wave(pipeline):
+    model = getattr(pipeline, "transformer", None)
+    state = getattr(model, "_h3_step_state", None)
+    if state is not None:
+        _clear_state(state)
+    table = getattr(pipeline, "_h3_table", None)
+    if table is not None:
+        table.finish()
+
+
 def install_step_fast(model, table=None):
     """Wrap model.forward and model._embed for wave-local 0-ULP reuse."""
     if os.getenv("H3_STEP_FAST", "1") != "1":
@@ -81,11 +95,7 @@ def install_step_fast(model, table=None):
     logged_packed = False
 
     def clear():
-        state["key"] = None
-        state["rope"] = None
-        state["text_embed"] = None
-        state["spans"] = None
-        state["active"] = False
+        _clear_state(state)
 
     if table is not None:
         orig_finish = table.finish
@@ -158,6 +168,13 @@ def install_step_fast(model, table=None):
 
     @wraps(orig_forward)
     def fast_forward(*, pdd_step=None, **kwargs):
+        try:
+            return run_step(pdd_step, kwargs)
+        except BaseException:
+            clear()
+            raise
+
+    def run_step(pdd_step, kwargs):
         if pdd_step is None or pdd_step == 0:
             clear()
 

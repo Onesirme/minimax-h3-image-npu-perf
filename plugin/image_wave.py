@@ -9,6 +9,7 @@ import weakref
 import torch
 import torch.distributed as dist
 
+from step_fast import finish_wave
 from dual_die import TilesSent, ensure_layout, wave_p2p
 from vae_split import local_owner, local_tiles
 
@@ -294,9 +295,7 @@ def denoise_pair(pipeline, parsed, image):
                 bar.update()
     finally:
         _layout.reset(marker)
-    table = getattr(pipeline, "_h3_table", None)
-    if table is not None:
-        table.finish()
+        finish_wave(pipeline)
     if _st:
         torch.npu.synchronize()
         _t3 = time.perf_counter()

@@ -14,6 +14,26 @@ _seen = set()
 FLAG = 'H3_CATLASS_QKV_PACK'
 
 
+def _preload_pack(module):
+    pack = module.pack
+
+    def checked_pack(tensors, meta, eps, fp16, cap, cores, nb, sw, mode):
+        if mode == 1:
+            # FC1 and the tail kernels still own two slots. Keep the four
+            # Strassen slots alive with that workspace across queued launches.
+            tile = tensors[8]
+            count = cores or module.cores()
+            if tile.numel() < count * 4 * 128 * 256:
+                scratch = getattr(tile, '_h3_qkv_tile4', None)
+                if scratch is None or scratch.size(0) < count:
+                    scratch = tile.new_empty((count, 4, 128, 256))
+                    tile._h3_qkv_tile4 = scratch
+                tensors = (*tensors[:8], scratch, *tensors[9:])
+        return pack(tensors, meta, eps, fp16, cap, cores, nb, sw, mode)
+
+    return checked_pack
+
+
 def load(build=False):
     global _lib
     if os.getenv(FLAG, '0') != '1':
@@ -45,12 +65,13 @@ def load(build=False):
                                            H3_PYTHON_INC=sysconfig.get_path('include'),
                                            H3_TORCH_DIR=str(Path(torch.__file__).resolve().parent),
                                            H3_TORCH_NPU_DIR=str(Path(torch_npu.__file__).resolve().parent)),
-                                       timeout=120)
+                                       timeout=360)
                         os.replace(stage, bundle)
         import torch
         spec = importlib.util.spec_from_file_location('_r24', so)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        module.pack = _preload_pack(module)
         _lib = module
         return module
     except (ImportError, OSError, subprocess.SubprocessError) as error:

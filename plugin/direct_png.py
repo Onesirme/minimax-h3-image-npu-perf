@@ -1,6 +1,8 @@
 """Optional MiniMax H3 RGB path for Omni's uncompressed PNG responses."""
+import atexit
 from contextvars import ContextVar
 import ctypes
+import fcntl
 from functools import lru_cache, wraps
 import hashlib
 import mmap
@@ -13,7 +15,7 @@ import os
 from pathlib import Path
 import runpy
 import struct
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 import zlib
 
 import numpy as np
@@ -88,11 +90,23 @@ def _library():
         target = cache / hashlib.sha256(src.read_bytes()).hexdigest() / "pack_rgb.so"
         target.parent.mkdir(mode=0o700, exist_ok=True)
         if not target.exists():
-            with tempfile.TemporaryDirectory(dir=cache) as d:
-                so = Path(d)/'pack.so'
-                subprocess.run(['gcc','-O3','-march=native','-shared','-fPIC',str(src),'-ldl','-o',str(so)],
-                               capture_output=True, check=True)
-                so.replace(target)
+            deadline = monotonic() + 60
+            with target.with_suffix(".lock").open("a") as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if monotonic() >= deadline:
+                            return None
+                        sleep(0.05)
+                if not target.exists():
+                    with tempfile.TemporaryDirectory(dir=cache) as d:
+                        so = Path(d) / "pack.so"
+                        subprocess.run(["gcc", "-O3", "-march=native", "-shared", "-fPIC",
+                                        str(src), "-ldl", "-o", str(so)],
+                                       capture_output=True, check=True, timeout=60)
+                        so.replace(target)
         lib = ctypes.CDLL(str(target))
         if not lib.png_ready():
             return None
@@ -215,13 +229,36 @@ def encode_png(rgb):
             pool.put(png)
 
 
+_owned_rgb = set()
+# A forked worker must never reap its parent's in-flight responses.
+os.register_at_fork(after_in_child=_owned_rgb.clear)
+
+
+def _unlink_rgb(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        # The consumer may already have restored the image in another process.
+        pass
+    _owned_rgb.discard(path)
+
+
+@atexit.register
+def _cleanup_rgb():
+    for path in _owned_rgb.copy():
+        try:
+            _unlink_rgb(path)
+        except OSError:
+            pass
+
+
 def _restore_rgb(key, shape):
     path = '/dev/shm/h3_rgb_'+uuid.UUID(hex=key).hex
     try:
         with open(path,'rb') as f:
             data = mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)
     finally:
-        os.unlink(path)
+        _unlink_rgb(path)
     print(f"[H3] rgb_shm restored /dev/shm bytes={len(data)}", flush=True)
     return _RGB(np.ndarray(shape,dtype=np.uint8,buffer=data))
 
@@ -231,12 +268,13 @@ def _share(a):
     path = '/dev/shm/h3_rgb_'+key
     fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600)
     try:
+        _owned_rgb.add(path)
         os.posix_fallocate(fd,0,a.nbytes)
         with mmap.mmap(fd,a.nbytes) as data:
             np.ndarray(a.shape,dtype=np.uint8,buffer=data)[:] = a
         return _restore_rgb,(key,a.shape)
     except BaseException:
-        os.unlink(path)
+        _unlink_rgb(path)
         raise
     finally:
         os.close(fd)

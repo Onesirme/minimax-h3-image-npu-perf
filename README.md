@@ -8,7 +8,97 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-**候选分支 `release/candidate-r55`**，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
+## 当前版本（R56）运行配置、环境变量、算子精度与合规声明
+
+`release/candidate-r56` 面向单张昇腾 A3 的两个逻辑 die。用 `bash start.sh --model-dir /path/to/MiniMax-H3-Image` 启动，默认监听 `0.0.0.0:8000`。下表按未覆盖环境的 TP2 路径列出有效默认值。同行多个值按变量顺序对应，单个值适用于整行。开关用 1 开启、0 关闭。形状、设备或依赖不满足时可回退原算子。
+
+### 启动、构建与资源
+
+| 变量 | TP2 默认值 | 范围与用途 |
+|---|---|---|
+| `MODEL_PATH`、`PORT` | `/home/model_weights/MiniMax-H3-Image`、8000 | 模型目录、服务端口，命令行优先 |
+| `H3_DEVICES` | min(2, 可见数) | 并行度受 `ASCEND_RT_VISIBLE_DEVICES`、`ASCEND_VISIBLE_DEVICES` 限制，继承调度器掩码 |
+| `H3_RECIPE_PORT`、`H3_KEEP_ALIVE_SEC` | 1、120 | 默认主机且未指定端口时启用回环 18089，HTTP 保活秒数 |
+| `VLLM_WORKER_MULTIPROC_METHOD`、`VLLM_OMNI_TARGET_DEVICE`、`VLLM_TARGET_DEVICE` | spawn、npu、npu | 工作进程及目标设备 |
+| `HF_HUB_OFFLINE`、`TRANSFORMERS_OFFLINE`、`PYTHONDONTWRITEBYTECODE` | 1 | 离线加载，禁写字节码 |
+| `PYTHONPATH`、`VLLM_PLUGINS` | 前置 plugin、继承 | 若指定插件清单，追加 h3_a3 |
+| `OMP_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS`、`NUMEXPR_NUM_THREADS` | 1 | 各 CPU 库的线程上限 |
+| `TASK_QUEUE_ENABLE`、`PYTORCH_NPU_ALLOC_CONF` | 1、`expandable_segments:True` | NPU 队列与显存分配 |
+| `H3_BUILD_WORKERS` | min(扩展数, 有效 CPU 数)，至少 1 | 手动值限于 1 至扩展数。五个扩展在有效 1/8/16 核下用 1/5/5 个线程，各有 360 秒编译预算 |
+| `PYTHON`、`ASCEND_HOME_PATH` | python3、`/usr/local/Ascend/cann-9.2.1` | VAE 子构建沿用 sys.executable，优先工具链的 aarch64-linux/bin/bisheng |
+| `H3_PYTHON_ROOT`、`H3_PYTHON_INC` | `/usr/local/python3.12.16`、当前解释器 include | M9/R24 独立构建根目录，启动器提供 M9/R24/M12 头文件目录 |
+| `H3_TORCH_DIR`、`H3_TORCH_NPU_DIR` | 当前 torch、torch_npu 包目录 | C++ 队列桥接头文件与链接库 |
+| `H3_CATLASS_ROOT`、`H3_FA3_ROOT` | `plugin/third_party/catlass`、`plugin/third_party/fa3` | 本地算子头文件 |
+| `H3_ASCENDC_CACHE` | AscendC/VAE 用 `/tmp/h3_ascendc_cache`，其余用系统临时目录 | 扩展构建产物，M9/M12/R24 分子目录，加锁发布 |
+| `H3_PNG_CACHE` | `TMPDIR` 或 `/tmp/h3_png_cache` | CPU PNG 库，编译加锁，超时 60 秒 |
+| `H3_NFS_PREFETCH`、`H3_NFS_THREADS`、`H3_NFS_WINDOW` | 1、4、可用内存 ≥24 GiB 时 2，否则 1 | 加载权重时预读，每个活动 rank 的读线程限制为 1–8，窗口按文件计 |
+
+### 请求、文本与后处理
+
+| 变量 | TP2 默认值 | 范围与用途 |
+|---|---|---|
+| `H3_WAVE`、`H3_WAVE_WAIT_MS`、`H3_WAIT_MS` | 3、250、250 | 合并 1–5 个兼容请求，等待 0–500 ms，末项为等待时间的后备值 |
+| `H3_FULL_WAIT`、`H3_SMART_WAIT`、`H3_PAIR_WAIT_MS` | 1、1、0 | 启用成组等待、动态结束判定、双请求附加等待毫秒数 |
+| `H3_WAVE_NOISE`、`H3_ASYNC_RANDN`、`H3_STAGE_TIME` | 1、1、0 | 按请求种子生成 CPU 噪声并成组广播、异步准备、阶段计时 |
+| `H3_HOST_LAYERS`、`H3_VISION_HOST` | 0、1 | 每 rank 主机文本层数 0–50，有主机文本层时视觉模块默认不驻主机 |
+| `H3_PACK`、`H3_PIN`、`H3_PREFETCH` | 1 | 主机文本层权重打包、锁页、预取 |
+| `H3_PAIR_TEXT`、`H3_CHECK_TEXT` | 1、未设（关） | 合并兼容文本，按需对照单条编码 |
+| `H3_TEXT_FUSION`、`H3_TEXT_ATTN_NZ`、`H3_TEXT_PEER_HBM`、`H3_TEXT_GRAPH` | 1 | Qwen 融合、注意力 NZ 权重、跨 die 归约、图重放 |
+| `H3_SHM_RING`、`H3_RGB_SHM` | 1 | IPC 环形槽与 RGB 文件传递。12 个 64 MiB 槽按代次和读者计数保护，空闲空间不足总量 1.5 倍、预分配失败或全忙时回退普通 IPC |
+| `H3_DIRECT_PNG`、`H3_STORED_PNG`、`H3_FUSED_PNG` | 1、1、0 | 直接编码 RGB、无压缩 DEFLATE 块、可选融合编码 |
+| `H3_FAST_JSON`、`H3_ASYNC_POSTPROC` | 1 | JSON/Base64 拼接及异步后处理 |
+| `H3_POSTPROC_WORKERS`、`H3_POSTPROC_PACE_MS` | 1/8/16 核为 1/3/3，单线程 400 ms，多线程 0 ms | 后处理并发与让行时间。有效核数取亲和性、可读 cgroup v2 各级配额与 v1 CPU 配额的最小值 |
+
+### DiT、通信与解码
+
+| 变量 | TP2 默认值 | 范围与用途 |
+|---|---|---|
+| `H3_NZ`、`H3_PAD_256`、`H3_CHAIN`、`H3_STEP_FAST` | 1 | NZ 布局、256 对齐、块链、逐步输入输出融合 |
+| `H3_ADALN_HOST`、`H3_REPLICATE` | 1、0 | 固定时间步调制表驻主机，复制路径仅限单图 |
+| `H3_ASCENDC`、`H3_ASCENDC_PACK`、`H3_ASCENDC_GATE_P2P` | 1 | 启用自定义内核、打包、双 die 门控 |
+| `H3_ASCENDC_GATE`、`H3_ASCENDC_UNPACK` | 0 | 独立门控、解包内核 |
+| `H3_LASER`、`MINDIE_SD_FA_TYPE`、`H3_LASER_IO`、`H3_LASER_HP` | 1、ascend_laser_attention、1、0 | MindIE 稠密注意力路径、后端、读写布局及可选高精度模式 |
+| `H3_DIT_ROPE`、`H3_QKV_PIPE`、`H3_QKV_PACK_FUSE`、`H3_SP_HALF` | 1、1、1、0 | 旋转位置编码、投影流水、融合打包、可选双分区 |
+| `H3_M12_FA`、`H3_M12_MODE` | 1、35124 | 首选 M12 稠密注意力及调度模式 |
+| `H3_CATLASS_QKV_PACK`、`H3_CATLASS_FC1_SWIGLU`、`H3_CATLASS_OUT_FC2` | 1 | QKV 打包、FC1 激活融合、OUT/FC2 投影 |
+| `H3_STRASSEN_QKV`、`H3_STRASSEN_FC1` | 1 | 适配形状下的稠密 Strassen-Winograd 投影 |
+| `H3_FAST_SWIGLU`、`H3_CMO_PREFETCH` | 0 | 前者无插件消费者，后者由启动器强制关闭 |
+| `H3_GATE_PAD`、`H3_GATE_OVERLAP`、`H3_REDUCE_CHUNKS` | 1、1、12 | 块链填充门控、通信重叠及基础分块数，分块依赖 TP2 和 NZ |
+| `H3_P2P_GATE`、`H3_P2P_TAPER`、`H3_P2P_AIV_THROTTLE` | 1 | 点对点门控、尾块调整、向量核限流 |
+| `H3_P2P_CHUNKS_B1`、`H3_P2P_CHUNKS_B2`、`H3_P2P_CHUNKS_B3` | 2、3、4 | 普通 P2P 按单图、双图、三图及以上分块 |
+| `H3_P2P_CHUNKS_B2_OUT`、`H3_P2P_CHUNKS_B2_FC2` | 继承 B2（3） | 双图投影各自覆盖 |
+| `H3_P2P_CHUNKS_B3_OUT`、`H3_P2P_CHUNKS_B3_FC2` | 继承 B3（4） | 三图及以上投影各自覆盖 |
+| `H3_PEER_HBM`、`H3_PEER_HBM_SIO`、`H3_PEER_HBM_MAX_ROWS` | 1、1、51200 | 依赖 P2P 与 AscendC 双 die 门控，启用对端显存、SIO 及缓冲行上限 |
+| `H3_PEER_CHUNKS_B1_OUT`、`H3_PEER_CHUNKS_B2_OUT`、`H3_PEER_CHUNKS_B3_OUT` | 8、16、16 | PeerHBM OUT 分块 |
+| `H3_PEER_CHUNKS_B1_FC2`、`H3_PEER_CHUNKS_B2_FC2`、`H3_PEER_CHUNKS_B3_FC2` | 6、14、16 | PeerHBM FC2 分块 |
+| `H3_PEER_OUT_AIV`、`H3_PEER_OUT_TAPER`、`H3_PEER_FC2_AIV`、`H3_PEER_FC2_TAPER` | 16、1、8、0 | 两投影中段向量核数和尾段调整 |
+| `H3_TILE_CHUNK`、`H3_TILE_BATCH`、`H3_ROWS` | 32、8、1 | 每 rank 分块、分批上限、按行拼图 |
+| `H3_VAE_IMG_PAR`、`H3_VAE_P2P` | 1 | 图像并行及解码结果传输 |
+| `H3_VAE_SPLIT_LINEAR`、`H3_VAE_FUSION`、`H3_VAE_FULL_BATCH` | 1 | 启用分块线性层支持与融合，默认整批投影，历史八分投影仅为后备 |
+| `H3_VAE_GRAPH`、`H3_VAE_RMS_NORM`、`H3_VAE_SWIGLU` | 1 | 解码图重放、RMS 归一化及激活融合 |
+| `H3_VAE_QKV_PACK_FUSED`、`H3_VAE_FA261`、`H3_VAE_W1_SWIGLU` | 1 | 融合 QKV、对应形状的 H3VaeFA261 稠密注意力及 W1 激活 |
+| `H3_VAE_OUT_RESSCALE`、`H3_VAE_W2_RESSCALE` | 1 | OUT、W2 投影与残差缩放融合 |
+
+### 计算、精度与隔离边界
+
+官方 4K 配置按请求执行完整 6 步、全部 50 层、全部有效 token 和稠密注意力。保留调用方的提示词、尺寸、种子和引导参数。权重来自官方模型，QKV/FC1 象限、NZ、VAE 通道交织与分片仅做可逆重排，可从原始权重逐位重建。无训练、改权、剪枝、稀疏化或有损权重。零量化，包括算子内部临时量化、INT8、FP8、MXFP8 和动态量化缩放。运算顺序及浮点舍入会影响输出。
+
+| 模块 | 数值路径 |
+|---|---|
+| 文本编码、图像组批、DiT 放置 | Qwen 使用 BF16 激活和权重，矩阵乘 FP32 累加。CPU 生成噪声，FP32 视频输入与 `video_patch_proj` 保持 FP32，写入嵌入时转 BF16。只复用与请求无关的固定时间步 AdaLN 表。 |
+| R24 QKV、M9 FC1/SwiGLU、M25 OUT/FC2 | BF16 乘数、FP32 矩阵累加，Strassen 和差为计算期中间量。QKV 预载用四槽，FC1 的 20/24 AIC 调度分别为 SW=6/5。逐图限定读写并计算尾行。原生半区对齐常量分别为 1、16，长度 n≥256 时 QKV 取 ceil(n/2)，FC1 取 16×ceil(n/32)，旧版 floor(n/256)×128 仅用于非 bounded 路径。 |
+| M12、DiT RoPE、LASER I/O | Q/K 为 BF16，V 和概率为 FP16，QK、PV 用 FP32 累加。M12 块内最大值、指数与局部和用 FP16，在线跨块合并用 FP32。LASER 后备路径的 V 打包与还原使用固定比例互逆变换。 |
+| TP2、块链、AscendC 门控与逐步融合 | PeerHBM 双端 BF16 求和，门控与残差保留 BF16 舍入边界，RMS 归约与调制用 FP32，末层 FP32 交给 PDD。侧流等开始或就绪事件，主流等完成后复用缓冲区。去噪退出时清理逐请求状态。 |
+| VAE 投影、归一化和解码 | QKV、W1/SwiGLU、OUT、W2 用 BF16 输入和权重、FP32 累加及偏置，RMS 用 FP32 归约，残差乘加分步舍入到 BF16。H3VaeFA261 用 BF16 QK、FP16 分数暂存，按行在线执行 FP32 softmax，以一次 Newton 迭代精化分母倒数。FP16 概率与 V 做 PV，两次矩阵乘均 FP32 累加，输出 BF16。 |
+| 启动器、构建脚本、队列、共享内存与响应 | 调度与传输不改变模型精度。最终 RGB 转 uint8，无损 PNG 和 Base64 传输。CPU 编码通过 ctypes 调用主机库，设备算子用 C++ 队列桥接。 |
+
+运行时按设备缓存 `get_device_limit()` 配额，调用 `torch.npu.set_device_limit` 后清空缓存。发射核数取硬件上限与配额的较小值，适配 20 AIC/40 AIV 与 24 AIC/48 AIV。M9、M12、R24 Strassen、VAE 按限额发射，工作区可按硬件上界分配，核内按 `GetBlockNum()` 分工。普通 R24 桥接仍有硬件查询路径。Qwen 在双端满足条件时预捕获 B=3 的 128/256/384/512 桶，B=1 独立，未命中可触发捕获。所有批量（含 B=1）均以全零输入捕获。VAE 预热 32 块。重放覆盖输入并复制输出，不跨请求缓存结果或特征。正式请求是否零新增捕获取决于实际日志。
+
+## 历史归档（R55 及更早版本）
+
+以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R56 说明为准。
+
+**候选分支 `release/candidate-r56b`**，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 

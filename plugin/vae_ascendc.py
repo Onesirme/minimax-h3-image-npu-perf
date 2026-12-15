@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import sys
 import sysconfig
 import tempfile
 
@@ -21,7 +22,7 @@ def bundle():
            (npu_dir / "lib/libtorch_npu.so").stat().st_mtime_ns)
     key = hashlib.sha256(repr(abi).encode())
     key.update((root / "aarch64-linux/ascend_toolkit_install.info").read_bytes())
-    for name in ("vae_ops.cpp", "vae_w1_swiglu.cpp", "vae_fused_gemm.cpp", "vae_queue.cpp", "vae_build.sh"):
+    for name in ("vae_ops.cpp", "vae_w1_swiglu.cpp", "vae_fused_gemm.cpp", "vae_fa261.cpp", "vae_queue.cpp", "vae_build.sh"):
         key.update((here / name).read_bytes())
     cache = Path(os.getenv("H3_ASCENDC_CACHE") or "/tmp/h3_ascendc_cache")
     return cache / ("vae_" + key.hexdigest()), root, torch_dir, npu_dir
@@ -41,8 +42,8 @@ def load(build=False):
                 if not path.is_file():
                     script = Path(__file__).resolve().with_name("vae_build.sh")
                     with tempfile.TemporaryDirectory(dir=cache) as tmp:
-                        subprocess.run(["bash", script], cwd=tmp, check=True, timeout=180,
-                                       env=dict(os.environ, H3_ASCENDC_CACHE=tmp, TMPDIR=tmp))
+                        subprocess.run(["bash", script], cwd=tmp, check=True, timeout=360,
+                                       env=dict(os.environ, H3_ASCENDC_CACHE=tmp, TMPDIR=tmp, PYTHON=sys.executable))
                         os.replace(Path(tmp) / directory.name, directory)
         if not path.is_file():
             return None
@@ -62,13 +63,17 @@ def current_ops():
         return None
     import torch_npu
     dev = torch.npu.current_device()
-    limits = torch_npu.npu.get_device_limit(dev)
-    cores = min(int(lib.aiv()), int(limits["vector_core_num"]))
+    from ascendc_runtime import clamp_cores
+    cores = clamp_cores(int(lib.aiv()), dev, "vector_core_num")
     if cores <= 0:
         return None
     ops = VaeOps(lib, cores)
-    if "cube_core_num" in limits:
-        ops.cubes = min(cores // 2, int(lib.aic()), int(limits["cube_core_num"]))
+    aic = lib.aic() if hasattr(lib, "aic") else None
+    if isinstance(aic, int):
+        ops.cubes = clamp_cores(min(cores // 2, aic), dev, "cube_core_num")
+    if ops.cubes <= 0:
+        return None
+    ops.tuned = ops.cubes in (20, 24)
     return ops
 
 
@@ -105,6 +110,8 @@ class VaeOps:
 
         self.use_qkv = os.getenv("H3_VAE_QKV_PACK_FUSED", "1") == "1"
         self._logged_qkv = False
+        self.use_fa261 = os.getenv("H3_VAE_FA261", "1") == "1"
+        self._logged_fa261 = False
         self.use_out = os.getenv("H3_VAE_OUT_RESSCALE", "1") == "1"
         self.use_w2 = os.getenv("H3_VAE_W2_RESSCALE", "1") == "1"
         self._logged_proj = set()
@@ -126,6 +133,16 @@ class VaeOps:
             print(f"[H3] VAE AscendC {name}+ResScale active (aic={self.cubes})", flush=True)
             self._logged_proj.add(width)
         return result
+
+    def fa261(self, q, k, v):
+        pad = (q.size(2) + 15) // 16 * 16
+        scratch = q.new_empty((self.cubes, 3 * (2 * pad * pad + q.size(2) * 64)), dtype=torch.float16)
+        out = torch.empty_like(q)
+        self.lib.queued_fa261(self.cubes, (q, k, v, out, scratch))
+        if not self._logged_fa261:
+            print(f"[H3] VAE AscendC H3VaeFA261 active (aic={self.cubes})", flush=True)
+            self._logged_fa261 = True
+        return out
 
     def rms_only(self, x, weight):
         norm = torch.empty_like(x)

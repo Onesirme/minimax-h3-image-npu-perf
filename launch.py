@@ -10,6 +10,21 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT = "/home/model_weights/MiniMax-H3-Image"
 
 
+def _build_workers(builders):
+    override = os.getenv("H3_BUILD_WORKERS")
+    if override:
+        return max(1, min(len(builders), int(override)))
+    try:
+        from plugin.fast_json import _effective_cpus
+        cpus = _effective_cpus()
+    except (ImportError, AttributeError, OSError):
+        try:
+            cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            cpus = os.cpu_count() or 1
+    return max(1, min(len(builders), cpus))
+
+
 def visible_count():
     import torch
     import torch_npu  # noqa: F401 - registers torch.npu
@@ -74,7 +89,7 @@ def main():
         batch = int(os.getenv("H3_TILE_BATCH", "8"))
         if not 1 <= batch <= 32:
             p.error("H3_TILE_BATCH must be in [1,32]")
-        if int(os.getenv("H3_POSTPROC_PACE_MS", "1200")) < 0:
+        if int(os.getenv("H3_POSTPROC_PACE_MS", "400")) < 0:
             p.error("H3_POSTPROC_PACE_MS must be nonnegative")
         for key in ("H3_TEXT_PEER_HBM", "H3_TEXT_ATTN_NZ",
                     "H3_M12_FA", "H3_P2P_GATE", "H3_PEER_HBM", "H3_PEER_HBM_SIO", "H3_TEXT_FUSION", "H3_VAE_GRAPH", "H3_STAGE_TIME", "H3_SHM_RING", "H3_SMART_WAIT", "H3_CATLASS_QKV_PACK", "H3_CATLASS_FC1_SWIGLU", "H3_CATLASS_OUT_FC2", "H3_SP_HALF", "H3_LASER_HP", "H3_FAST_SWIGLU", "H3_CMO_PREFETCH", "H3_FULL_WAIT", "H3_RGB_SHM", "H3_FUSED_PNG", "H3_VAE_P2P",
@@ -205,7 +220,8 @@ def main():
             builders.append(load_fa)
         if len(builders) > 1:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=len(builders)) as pool:
+            build_workers = _build_workers(builders)
+            with ThreadPoolExecutor(max_workers=build_workers) as pool:
                 for fut in [pool.submit(fn, build=True) for fn in builders]:
                     fut.result()
         elif builders:

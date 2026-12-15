@@ -47,12 +47,22 @@ def load(build=False):
                                            H3_PYTHON_INC=sysconfig.get_path('include'),
                                            H3_TORCH_DIR=str(Path(torch.__file__).resolve().parent),
                                            H3_TORCH_NPU_DIR=str(Path(torch_npu.__file__).resolve().parent)),
-                                       timeout=120)
+                                       timeout=360)
                         os.replace(stage, bundle)
         import torch
         spec = importlib.util.spec_from_file_location('_m9', so)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        # Direct tail callers may request more than the current device quota.
+        tail = module.fc1_tail
+
+        def fc1_tail(tensors, rows, cores=0):
+            from ascendc_runtime import clamp_cores
+            if cores > 0:
+                cores = clamp_cores(cores, tensors[0].device, 'cube_core_num')
+            return tail(tensors, rows, cores)
+
+        module.fc1_tail = fc1_tail
         _lib = module
         return module
     except (ImportError, OSError, subprocess.SubprocessError) as error:
@@ -177,7 +187,9 @@ def install(mlp):
     lib = load()
     if lib is None:
         return False
-    cores = lib.cores()
+    from ascendc_runtime import clamp_cores
+    hardware_cores = lib.cores()
+    cores = clamp_cores(hardware_cores, w.device, 'cube_core_num')
     if cores <= 0:
         return False
     # Older queue modules only accept complete 128-row half tiles.
@@ -187,7 +199,8 @@ def install(mlp):
     use_strassen = os.getenv(STRASSEN_FLAG, '1') == '1' and hasattr(lib, 'strassen_fc1')
     if use_strassen:
         w.data = pack_strassen(raw)
-        full_aiv = lib.aiv() if hasattr(lib, 'aiv') else cores * 2
+        hardware_aiv = lib.aiv() if hasattr(lib, 'aiv') else hardware_cores * 2
+        full_aiv = clamp_cores(hardware_aiv, w.device, 'vector_core_num')
 
         def strassen_prep(phase, *pargs):
             if phase == 'init':
@@ -196,8 +209,8 @@ def install(mlp):
                 if not spans or not y.is_contiguous() or y.dtype != w.dtype or y.device != w.device:
                     return None
                 total_hm = sum(sp[2] for sp in spans)
-                ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
-                lib.strassen_bpre((w, ws['ws_b']), av_cores)
+                ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, total_hm)
+                lib.strassen_bpre((w, ws['ws_b']), min(av_cores, full_aiv))
                 return dict(
                     y_ptr=y.data_ptr(),
                     y_len=len(y),
@@ -216,7 +229,7 @@ def install(mlp):
                     ready = hm if sl_stop >= e else min(hm, max(0, sl_stop - s - hm))
                     if ready > done:
                         lib.strassen_apre((y, ws['ws_a']), ws['cap_hm'], s, dst, hm,
-                                          av_cores, done, ready - done, *((e - s,) if bounded else ()))
+                                          min(av_cores, full_aiv), done, ready - done, *((e - s,) if bounded else ()))
                         state['r_done'][i] = ready
                         state['launched'][i] = ready == hm
 
@@ -235,9 +248,9 @@ def install(mlp):
             if len(x) < 16384:
                 if ws_a_fc2 is not None:
                     raise ValueError('FC2 apre requires Strassen spans')
-                ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
+                ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, 128)
                 y = x.new_empty((len(x), 7168))
-                lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
+                lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), cores)
                 return y
             spans = None
             if (state is not None and state['y_ptr'] == x.data_ptr()
@@ -249,12 +262,12 @@ def install(mlp):
                 if not spans:
                     if ws_a_fc2 is not None:
                         raise ValueError('FC2 apre requires Strassen spans')
-                    ws = _get_strassen_ws(w.device, w.dtype, cores, 128)
+                    ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, 128)
                     y = x.new_empty((len(x), 7168))
-                    lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), 0)
+                    lib.fc1_tail((x, w, y, ws['ws_tile']), len(x), cores)
                     return y
                 total_hm = sum(sp[2] for sp in spans)
-                ws = _get_strassen_ws(w.device, w.dtype, cores, total_hm)
+                ws = _get_strassen_ws(w.device, w.dtype, hardware_cores, total_hm)
                 lib.strassen_bpre((w, ws['ws_b']), full_aiv)
                 for s, e, hm, dst in spans:
                     lib.strassen_apre((x, ws['ws_a']), ws['cap_hm'], s, dst, hm, full_aiv, 0, hm,
@@ -282,7 +295,7 @@ def install(mlp):
                 for s, e, hm, _ in spans:
                     start = s + 2 * hm
                     if start < e:
-                        lib.fc1_tail((x[start:e], w, y[start:e], ws['ws_tile']), e - start, 0)
+                        lib.fc1_tail((x[start:e], w, y[start:e], ws['ws_tile']), e - start, cores)
             return y
 
         def forward(x):
@@ -311,7 +324,7 @@ def install(mlp):
             print(f'[H3] CATLASS FC1+SwiGLU active rows={len(x)} padded={len(z)} cores={cores}', flush=True)
             _seen.add(key)
         y = z.new_empty((len(z), 7168))
-        ws = z.new_empty((cores, 2, 128, 256))
+        ws = z.new_empty((hardware_cores, 2, 128, 256))
         lib.launch((z, w, y, ws), len(z), 1)
         return y if padded is None else y[:len(x)]
 
