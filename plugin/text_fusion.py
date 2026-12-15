@@ -154,7 +154,20 @@ def install_text_fusion(pipeline):
             mlp.forward = mlp_fwd
             fused_mlp += 1
 
-    if os.getenv("H3_TEXT_GRAPH", "1") == "1" and hasattr(model, "rotary_emb") and len(layers) % 2 == 0:
+    def graph_layer_ready(layer):
+        for group, names in (("self_attn", ("qkv_proj", "o_proj")),
+                             ("mlp", ("gate_up_proj", "down_proj"))):
+            block = getattr(layer, group, None)
+            for name in names:
+                proj = getattr(block, name, None)
+                weight = getattr(proj, "weight", None)
+                if weight is None or weight.device.type != "npu" or getattr(proj, "bias", None) is not None:
+                    return False
+        return True
+
+    if (os.getenv("H3_TEXT_GRAPH", "1") == "1" and hasattr(model, "rotary_emb")
+            and len(layers) % 2 == 0 and int(os.getenv("H3_HOST_LAYERS", "0")) == 0
+            and all(graph_layer_ready(layer) for layer in layers)):
         orig_model_fwd = model.forward
         inv_freq_cache = {}
         graph_cache = {}

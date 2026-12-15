@@ -135,16 +135,17 @@ class StepFastTest(unittest.TestCase):
                       text_pos_info=t_pos, img_position_ids=pos_ids)
             r_emb, r_rope, r_t = ref_model.forward(pdd_step=step, **kw)
             f_emb, f_rope, f_t = fast_model.forward(pdd_step=step, **kw)
-            table.set_step_hint((round(float(1.0 - sigmas[step]), 7),))
+            table.set_step_hint((float(1.0 - sigmas[step]),))
             table.prepare(f_t)
             table.set_step_hint(None)
             self.assertTrue(torch.equal(r_emb, f_emb))
             self.assertTrue(torch.equal(r_rope, f_rope))
             self.assertTrue(torch.equal(r_t, f_t))
 
-        # Only 1 rope + 1 refiner call across all 5 steps, ZERO extra digests/votes!
+        # Only RoPE is reused. Every step refines text and hits the prefilled grid.
         self.assertEqual(fast_model.rope_calls, 1)
-        self.assertEqual(fast_model.refiner_calls, 1)
+        self.assertEqual(fast_model.refiner_calls, 5)
+        self.assertIsNone(state["text_embed"])
         self.assertEqual(digest_calls[0], pre_digests)
         self.assertEqual(vote_calls[0], pre_votes)
         # Wave finish wipes wave cache cleanly (zero cross-request caching)

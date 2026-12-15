@@ -63,7 +63,8 @@ def ensure_layout(self):
     if not getattr(self, "_h3_nz_ready", False):
         import torch_npu
         from tp_overlap import enable_overlap
-        chunks = int(os.getenv("H3_REDUCE_CHUNKS", "1"))
+        chunks = max(1, int(os.getenv("H3_REDUCE_CHUNKS", "1")))
+        sp_half = os.getenv("H3_SP_HALF") == "1"
         if chunks > 1:
             enable_overlap(self, chunks)
         if os.getenv("H3_CHAIN") == "1":
@@ -82,15 +83,16 @@ def ensure_layout(self):
         count = 0
         fused_fc1 = fused_qkv = cat_mm = 0
         use_qkv = (laser_io and dit_rope and os.getenv("H3_CATLASS_QKV_PACK") == "1"
-                   and os.getenv("H3_QKV_PACK_FUSE") == "1" and os.getenv("H3_SP_HALF") != "1")
-        use_out_fc2 = os.getenv("H3_CATLASS_OUT_FC2", "0") == "1"
+                   and os.getenv("H3_QKV_PACK_FUSE") == "1" and not sp_half)
+        use_out_fc2 = (os.getenv("H3_CATLASS_OUT_FC2", "0") == "1"
+                       and chunks > 1 and not sp_half)
         if use_qkv:
             import catlass_qkv
         for block in self.transformer.blocks:
             packed_qkv = use_qkv and catlass_qkv.install(block.attn)
             fused_qkv += int(packed_qkv)
             fused = False
-            if os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
+            if not sp_half and os.getenv("H3_CATLASS_FC1_SWIGLU", "0") == "1":
                 from catlass_fc1 import install
                 fused = install(block.mlp)
                 fused_fc1 += int(fused)

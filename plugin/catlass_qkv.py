@@ -284,8 +284,8 @@ def install(attn):
         if use_strassen:
             project_strassen(x, totals, tensors, meta, int(v_fp16))
         else:
-            ws = x.new_empty((hardware_cores, 2, 128, 256))
-            lib.launch(tensors + (ws,), meta, attn.q_norm.variance_epsilon, int(v_fp16))
+            ws = x.new_empty((cores, 2, 128, 256))
+            lib.launch(tensors + (ws,), meta, attn.q_norm.variance_epsilon, int(v_fp16), cores)
         return tuple(tuple(t[(end-pad)*28:end*28].view(1, 28, pad, 128)
                            for t in (q, k, v)) for end, (_, _, pad) in zip(ends, requests))
 

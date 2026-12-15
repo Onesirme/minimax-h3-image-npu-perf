@@ -160,9 +160,10 @@ extern "C" int r24cores() {
     return platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
 }
 
-extern "C" int r24(void* stream,uint8_t** p,const int* meta,float eps,int v_fp16) {
-    int cores=r24cores();
-    r24_qkv<layout::nZ><<<cores,0,stream>>>(
+extern "C" int r24(void* stream,uint8_t** p,const int* meta,float eps,int v_fp16,int cores) {
+    int hw = r24cores();
+    int grid = (cores > 0 && cores <= hw) ? cores : hw;
+    r24_qkv<layout::nZ><<<grid,0,stream>>>(
         p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],
         meta[2],meta[0],meta[1],meta[3],meta[4],meta[5],meta[6],meta[7],meta[8],eps,v_fp16);
     return 0;

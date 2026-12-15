@@ -169,6 +169,11 @@ def test_zero_capture_and_first_replay(monkeypatch):
     pipe = Pipeline()
     pipe.text_encoder = SimpleNamespace(text_model=model)
     buf = torch.empty(3 * 512 * 5120, device="npu", dtype=torch.bfloat16)
+    # The capture fixture must satisfy the same placement contract as Qwen.
+    proj = SimpleNamespace(weight=buf, bias=None)
+    for layer in model.layers:
+        layer.self_attn = SimpleNamespace(qkv_proj=proj, o_proj=proj)
+        layer.mlp = SimpleNamespace(gate_up_proj=proj, down_proj=proj)
     pipe._h3_peer_ctx = SimpleNamespace(loc_bufs=[buf, buf], used=[True, True], ping=0)
     assert text_fusion.install_text_fusion(pipe)
     with torch.npu.stream(torch.npu.Stream()):

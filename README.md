@@ -8,9 +8,9 @@ tags:
 
 [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
 
-## 当前版本（R57）运行配置、环境变量、算子精度与合规声明
+## main (R57-final) 运行配置、环境变量、算子精度与合规声明
 
-`release/candidate-r57` 面向单张昇腾 A3 的两个逻辑 die。用 `bash start.sh --model-dir /path/to/MiniMax-H3-Image` 启动，默认监听 `0.0.0.0:8000`。下表按未覆盖环境的 TP2 路径列出有效默认值。同行多个值按变量顺序对应，单个值适用于整行。开关用 1 开启、0 关闭。形状、设备或依赖不满足时可回退原算子。
+`main (R57-final)` 面向单张昇腾 A3 的两个逻辑 die。用 `bash start.sh --model-dir /path/to/MiniMax-H3-Image` 启动，默认监听 `0.0.0.0:8000`。下表按未覆盖环境的 TP2 路径列出有效默认值。同行多个值按变量顺序对应，单个值适用于整行。开关用 1 开启、0 关闭。形状、设备或依赖不满足时可回退原算子。
 
 ### 启动、构建与资源
 
@@ -31,7 +31,7 @@ tags:
 | `H3_CATLASS_ROOT`、`H3_FA3_ROOT` | `plugin/third_party/catlass`、`plugin/third_party/fa3` | 本地算子头文件 |
 | `H3_ASCENDC_CACHE` | AscendC/VAE 用 `/tmp/h3_ascendc_cache`，其余用系统临时目录 | 扩展构建产物，M9/M12/R24 分子目录，加锁发布 |
 | `H3_PNG_CACHE` | `TMPDIR` 或 `/tmp/h3_png_cache` | CPU PNG 库，编译加锁，超时 60 秒 |
-| `H3_NFS_PREFETCH`、`H3_NFS_THREADS`、`H3_NFS_WINDOW` | 1、4、可用内存 ≥24 GiB 时 2，否则 1 | 加载权重时预读，每个活动 rank 的读线程限制为 1–8，窗口按文件计 |
+| `H3_NFS_PREFETCH`、`H3_NFS_THREADS`、`H3_NFS_WINDOW` | 1、4、可用内存 ≥24 GiB 时 2，否则 1 | 至少两个分片且未指定加载策略时，默认对网络文件系统中超过可用内存 90% 的权重启用预读。`force` 跳过文件系统与容量判断。每个活动 rank 用 1–8 个读线程，窗口为 1–3 个文件 |
 
 ### 请求、文本与后处理
 
@@ -42,8 +42,8 @@ tags:
 | `H3_WAVE_NOISE`、`H3_ASYNC_RANDN`、`H3_STAGE_TIME` | 1、1、0 | 按请求种子生成 CPU 噪声并成组广播、异步准备、阶段计时 |
 | `H3_HOST_LAYERS`、`H3_VISION_HOST` | 0、1 | 每 rank 主机文本层数 0–50，有主机文本层时视觉模块默认不驻主机 |
 | `H3_PACK`、`H3_PIN`、`H3_PREFETCH` | 1 | 主机文本层权重打包、锁页、预取 |
-| `H3_PAIR_TEXT`、`H3_CHECK_TEXT` | 1、未设（关） | 合并兼容文本，按需对照单条编码 |
-| `H3_TEXT_FUSION`、`H3_TEXT_ATTN_NZ`、`H3_TEXT_PEER_HBM`、`H3_TEXT_GRAPH` | 1 | Qwen 融合、注意力 NZ 权重、跨 die 归约、图重放 |
+| `H3_PAIR_TEXT`、`H3_CHECK_TEXT` | 1、未设（关） | 合并兼容文本，开启检查时每次对照单条编码，差异超限仅本次回退 |
+| `H3_TEXT_FUSION`、`H3_TEXT_ATTN_NZ`、`H3_TEXT_PEER_HBM`、`H3_TEXT_GRAPH` | 1 | Qwen 融合、注意力 NZ 权重、跨 die 归约、图重放。图要求主机文本层为 0、层数为偶数，每层 QKV、O、GateUp、Down 投影无偏置且权重均在 NPU |
 | `H3_SHM_RING`、`H3_RGB_SHM` | 1 | IPC 环形槽与 RGB 文件传递。12 个 64 MiB 槽按代次和读者计数保护，空闲空间不足总量 1.5 倍、预分配失败或全忙时回退普通 IPC |
 | `H3_DIRECT_PNG`、`H3_STORED_PNG`、`H3_FUSED_PNG` | 1、1、0 | 直接编码 RGB、无压缩 DEFLATE 块、可选融合编码 |
 | `H3_FAST_JSON`、`H3_ASYNC_POSTPROC` | 1 | JSON/Base64 拼接及异步后处理 |
@@ -54,21 +54,21 @@ tags:
 | 变量 | TP2 默认值 | 范围与用途 |
 |---|---|---|
 | `H3_NZ`、`H3_PAD_256`、`H3_CHAIN`、`H3_STEP_FAST` | 1 | NZ 布局、256 对齐、块链、逐步输入输出融合 |
-| `H3_ADALN_HOST`、`H3_REPLICATE` | 1、0 | 固定时间步调制表驻主机，复制路径仅限单图 |
+| `H3_ADALN_HOST`、`H3_REPLICATE` | 1、0 | AdaLN 主参数驻 CPU，固定时间步投影表驻 NPU，复制路径仅限单图 |
 | `H3_ASCENDC`、`H3_ASCENDC_PACK`、`H3_ASCENDC_GATE_P2P` | 1 | 启用自定义内核、打包、双 die 门控 |
 | `H3_ASCENDC_GATE`、`H3_ASCENDC_UNPACK` | 0 | 独立门控、解包内核 |
 | `H3_LASER`、`MINDIE_SD_FA_TYPE`、`H3_LASER_IO`、`H3_LASER_HP` | 1、ascend_laser_attention、1、0 | MindIE 稠密注意力路径、后端、读写布局及可选高精度模式 |
 | `H3_DIT_ROPE`、`H3_QKV_PIPE`、`H3_QKV_PACK_FUSE`、`H3_SP_HALF` | 1、1、1、0 | 旋转位置编码、投影流水、融合打包、可选双分区 |
-| `H3_M12_FA`、`H3_M12_MODE` | 1、35124 | 首选 M12 稠密注意力及调度模式 |
-| `H3_CATLASS_QKV_PACK`、`H3_CATLASS_FC1_SWIGLU`、`H3_CATLASS_OUT_FC2` | 1 | QKV 打包、FC1 激活融合、OUT/FC2 投影 |
+| `H3_M12_FA`、`H3_M12_MODE` | 1、35124 | 首选 M12 稠密注意力及调度模式。多文档发射要求 35124，逐图发射被拒时退回原稠密注意力 |
+| `H3_CATLASS_QKV_PACK`、`H3_CATLASS_FC1_SWIGLU`、`H3_CATLASS_OUT_FC2` | 1 | QKV 打包、FC1 激活融合、OUT/FC2 投影。M25 需 `H3_REDUCE_CHUNKS > 1` 且 `H3_CATLASS_FC1_SWIGLU=1`。`H3_SP_HALF=1` 时关闭这三项打包 |
 | `H3_STRASSEN_QKV`、`H3_STRASSEN_FC1` | 1 | 适配形状下的稠密 Strassen-Winograd 投影 |
 | `H3_FAST_SWIGLU`、`H3_CMO_PREFETCH` | 0 | 前者无插件消费者，后者由启动器强制关闭 |
 | `H3_GATE_PAD`、`H3_GATE_OVERLAP`、`H3_REDUCE_CHUNKS` | 1、1、12 | 块链填充门控、通信重叠及基础分块数，分块依赖 TP2 和 NZ |
-| `H3_P2P_GATE`、`H3_P2P_TAPER`、`H3_P2P_AIV_THROTTLE` | 1 | 点对点门控、尾块调整、向量核限流 |
-| `H3_P2P_CHUNKS_B1`、`H3_P2P_CHUNKS_B2`、`H3_P2P_CHUNKS_B3` | 2、3、4 | 普通 P2P 按单图、双图、三图及以上分块 |
+| `H3_P2P_GATE`、`H3_P2P_TAPER`、`H3_P2P_AIV_THROTTLE` | 1 | 点对点门控、尾块调整、向量核限流。普通 P2P 默认按行数分块，4K 的 B=2 实际 OUT/FC2 为 4/5 块，B=3 为 6/6 块 |
+| `H3_P2P_CHUNKS_B1`、`H3_P2P_CHUNKS_B2`、`H3_P2P_CHUNKS_B3` | 2、3、4 | 普通 P2P 单图、双图、三图及以上的名义块数，至少 1。影响预热，关闭 taper 或行数 ≤20000 时用于均分 |
 | `H3_P2P_CHUNKS_B2_OUT`、`H3_P2P_CHUNKS_B2_FC2` | 继承 B2（3） | 双图投影各自覆盖 |
 | `H3_P2P_CHUNKS_B3_OUT`、`H3_P2P_CHUNKS_B3_FC2` | 继承 B3（4） | 三图及以上投影各自覆盖 |
-| `H3_PEER_HBM`、`H3_PEER_HBM_SIO`、`H3_PEER_HBM_MAX_ROWS` | 1、1、51200 | 依赖 P2P 与 AscendC 双 die 门控，启用对端显存、SIO 及缓冲行上限 |
+| `H3_PEER_HBM`、`H3_PEER_HBM_SIO`、`H3_PEER_HBM_MAX_ROWS` | 1、1、51200 | 依赖 P2P 与 AscendC 双 die 门控，启用对端显存、SIO 及缓冲行上限。两端 AIV 数或行上限不一致时退出 PeerHBM，分块数限 1–20 |
 | `H3_PEER_CHUNKS_B1_OUT`、`H3_PEER_CHUNKS_B2_OUT`、`H3_PEER_CHUNKS_B3_OUT` | 8、16 或 14、16 | 双图 OUT 在可用 AIV ≤ 40 时请求 16 块，超过 40 时请求 14 块 |
 | `H3_PEER_CHUNKS_B1_FC2`、`H3_PEER_CHUNKS_B2_FC2`、`H3_PEER_CHUNKS_B3_FC2` | 6、18 或 10、16 | 双图 FC2 在可用 AIV ≤ 40 时请求 18 块，超过 40 时请求 10 块 |
 | `H3_PEER_OUT_AIV`、`H3_PEER_OUT_TAPER`、`H3_PEER_FC2_AIV`、`H3_PEER_FC2_TAPER` | 单图、三图为 16、1、8、0 | 中段 AIV 数与变宽分块开关，双图默认值见 M56d。末块使用全部可用 AIV |
@@ -87,20 +87,24 @@ tags:
 
 官方 4K 配置按请求执行完整 6 步、全部 50 层、全部有效 token 和稠密注意力。保留调用方的提示词、尺寸、种子和引导参数。权重来自官方模型，QKV/FC1 象限、NZ、VAE 通道交织与分片仅做可逆重排，可从原始权重逐位重建。无训练、改权、剪枝、稀疏化或有损权重。零量化，包括算子内部临时量化、INT8、FP8、MXFP8 和动态量化缩放。运算顺序及浮点舍入会影响输出。
 
+每个请求独立构造打包信息。配对去噪要求引导系数为 1 且步数匹配模型时间表。`H3_STEP_FAST=1` 时 B=1/2/3 的 6 步均执行 `condition_proj` 与 `token_refiner`，不跳过神经网络层。仅在当前批次内复用静态 `rope_table` 与连续 `copy_` 的区间信息，退出时在 `finally` 中清除。
+
+`H3_ADALN_HOST=1` 将 AdaLN 主参数移到 CPU。启动时在 NPU 为冻结的 sigma 网格预填 6 组投影常量。快速查找仅使用预填项，按 IEEE-754 FP32 位模式和设备精确匹配并核验权重签名。签名变化时清表，未命中时按完整嵌入摘要与双端投票处理，运行时提示不写入快速表。
+
 | 模块 | 数值路径 |
 |---|---|
 | 文本编码、图像组批、DiT 放置 | Qwen 使用 BF16 激活和权重，矩阵乘 FP32 累加。CPU 生成噪声，FP32 视频输入与 `video_patch_proj` 保持 FP32，写入嵌入时转 BF16。只复用与请求无关的固定时间步 AdaLN 表。 |
 | R24 QKV、M9 FC1/SwiGLU、M25 OUT/FC2 | BF16 乘数、FP32 矩阵累加，Strassen 和差为计算期中间量。QKV 预载用四槽，FC1 的 20/24 AIC 调度分别为 SW=6/5。逐图限定读写并计算尾行。每图有 `n >= 256` 行时，原生 bounded 路径的半区行数（half-m）为 FC1 `16 * ceil(n / 32)`、QKV `ceil(n / 2)`。仅旧版非 bounded 后备路径使用 `floor(n / 256) * 128`。 |
-| M12、DiT RoPE、LASER I/O | Q/K 为 BF16，V 和概率为 FP16，QK、PV 用 FP32 累加。M12 块内最大值、指数与局部和用 FP16，在线跨块合并用 FP32。LASER 后备路径的 V 打包与还原使用固定比例互逆变换。 |
-| TP2、块链、AscendC 门控与逐步融合 | PeerHBM 双端 BF16 求和，门控与残差保留 BF16 舍入边界，RMS 归约与调制用 FP32，末层 FP32 交给 PDD。侧流等开始或就绪事件，主流等完成后复用缓冲区。去噪退出时清理逐请求状态。 |
-| VAE 投影、归一化和解码 | QKV、W1/SwiGLU、OUT、W2 用 BF16 输入和权重、FP32 累加及偏置，RMS 用 FP32 归约，残差乘加分步舍入到 BF16。H3VaeFA261 用 BF16 QK、FP16 分数暂存，按行在线执行 FP32 softmax，以一次 Newton 迭代精化分母倒数。FP16 概率与 V 做 PV，两次矩阵乘均 FP32 累加，输出 BF16。 |
-| 启动器、构建脚本、队列、共享内存与响应 | 调度与传输不改变模型精度。最终 RGB 转 uint8，无损 PNG 和 Base64 传输。CPU 编码通过 ctypes 调用主机库，设备算子用 C++ 队列桥接。 |
+| M12、DiT RoPE、LASER I/O | `H3_M12_FA=1` 的 M12 路径（`v_fp16=2`）只将标准 `1/sqrt(128)` 折入 Q，不做 `1/256` 缩放。Q/K 为 BF16，V 和概率为 FP16，QK、PV 用 FP32 累加。`m12_fa.cpp` 的块内最大值、指数、局部和及 PV 部分结果以 FP16 暂存，在线跨块合并使用 FP32。仅上游 MindIE LASER 后备路径（如 `H3_M12_FA=0`）对 V 打包和还原分别使用 `1/256` 和 `256`。 |
+| TP2、块链、AscendC 门控与逐步融合 | `ascendc_ops.cpp` 将双端 BF16 部分结果转为 FP32 相加，再舍入至 BF16，门控与残差保留 BF16 舍入边界，RMS 归约与调制用 FP32，末层 FP32 交给 PDD。侧流等开始或就绪事件，主流等完成后复用缓冲区。去噪退出时清理逐请求状态。 |
+| VAE 投影、归一化和解码 | QKV、W1/SwiGLU、OUT、W2 用 BF16 输入和权重、FP32 累加及偏置，RMS 用 FP32 归约，残差乘加分步舍入到 BF16。H3VaeFA261 用 BF16 QK、FP16 分数暂存，`vae_fa261.cpp` 在完整的填充行上执行 FP32 softmax，以一次 Newton 迭代精化分母倒数。FP16 概率与 V 做 PV，两次矩阵乘均 FP32 累加，输出 BF16。 |
+| 启动器、构建脚本、队列、共享内存与响应 | 调度与传输不改变模型精度。最终 RGB 转 uint8，无损 PNG 和 Base64 传输。`direct_png.py` 仅在主机 CPU 通过 ctypes 调用 `pack_rgb.c`，设备算子经 C++ 队列桥接，不使用设备 ctypes。 |
 
-运行时按设备缓存 `get_device_limit()` 配额，调用 `torch.npu.set_device_limit` 后清空缓存。发射核数取硬件上限与配额的较小值，适配 20 AIC/40 AIV 与 24 AIC/48 AIV。M9、M12、R24 Strassen、VAE 按限额发射，工作区可按硬件上界分配，核内按 `GetBlockNum()` 分工。普通 R24 桥接仍有硬件查询路径。Qwen 在双端满足条件时预捕获 B=3 的 128/256/384/512 桶，B=1 独立预捕获 128/256 桶，未命中可触发捕获。所有批量（含 B=1）均以全零输入捕获。VAE 预热 32 块。重放覆盖输入并复制输出，不跨请求缓存结果或特征。正式请求是否零新增捕获取决于实际日志。
+运行时按设备缓存 `get_device_limit()` 配额，调用 `torch.npu.set_device_limit` 后清空缓存。发射核数取硬件上限与配额的较小值，适配 20 AIC/40 AIV 与 24 AIC/48 AIV。M9、M12、R24 Strassen、VAE 按限额发射，工作区可按硬件上界分配，核内按 `GetBlockNum()` 分工。普通 R24 按配额分配工作区并传入相同的发射核数。Qwen 在双端满足条件时预捕获 B=3 的 128/256/384/512 桶，B=1 独立预捕获 128/256 桶，未命中可触发捕获。所有批量（含 B=1）均以全零输入捕获。VAE 预热 32 块。重放覆盖输入并复制输出，不跨请求缓存结果或特征。正式请求是否零新增捕获取决于实际日志。
 
-### R57 候选版本变更
+### main (R57-final) 继承的 R57 变更
 
-`release/candidate-r57` 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留原模型的 FP32 投影。以下五项变更均不引入量化或近似计算。
+R57 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留原模型的 FP32 投影。以下五项变更均不引入量化或近似计算。
 
 - **M56d**。PeerHBM 按可用 AIV 配额选择双图计划（20000 < 行数 ≤ 35000）。以下依次列出请求块数、中段 AIV 数和 taper。20 AIC / 40 AIV 时，OUT 为 `16/16/1`，FC2 为 `18/8/1`。24 AIC / 48 AIV 时，OUT 为 `14/20/0`，FC2 为 `10/8/0`。按 256 行对齐后实际块数可能较少，例如 33056 行在 48 AIV 下的 OUT 生成 13 块。每个乒乓缓冲区有 20 个就绪通知槽，Python 的 `_PEER_MAX_CHUNKS` 与扩展的 `PEER_MAX_CHUNKS` 均为 20。
 - **R57b**。生产路径 `strassen_fc1` 使用 Preload，按核与 QKV 复用四槽工作区。每槽通过跨核标志同步读写，融合 FC2 预处理的 `strassen_fc1_apre` 保留双槽。
@@ -108,11 +112,24 @@ tags:
 - **M49o2**。满足 4K 原尺寸及模型均值、标准差检查时，`H3VaeStitchRgb` 沿用先纵后横的 FP32 拼接顺序，融合原有像素变换并直接写出 HWC 格式的 `uint8` RGB。TP2 等待传输完成后按奇偶顺序交错写入同一张图的连续存储，满足布局条件时复用块视图。
 - **R57c6**。仅在 20/24 AIC 的融合 W1 默认使用变体 40。矩阵乘以 FP32 累加，结果写入四槽 BF16 工作区，再在向量核上以 FP32 加偏置并在 SwiGLU 前舍入到 BF16。与双槽路径的舍入位置不同。QKV、OUT 和 W2 的默认调度保持不变。
 
-## 历史归档（R55 及更早版本）
+### R57-final 开发机复核
 
-以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R57 说明为准。
+生产代码 `51fe8dc` 在 1、8、16 核独立空缓存中分别冷构建 5/5 个扩展，耗时 161.490、62.900、56.781 秒。含回归测试的 `dcf4415` 运行完整测试套件，409 项通过，0 失败，0 跳过，19 条警告。
 
-**候选分支 `release/candidate-r56b`**，面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。尚未测本版正式成绩。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
+通过 `start.sh` 启动服务，客户端与服务端使用相同 CPU 亲和性。每组预热 1 张，随后并发 5 请求生成 15 张不同的 4096×4096 图像。下表为开发机模拟结果，正式计时不含服务启动和预热。
+
+| CPU 核数 | 服务就绪 (s) | 15 张耗时 (s) | 平均 (ms/图) | 全程峰值 HBM (MiB，die 0/1) | 正式阶段峰值 HBM (MiB，die 0/1) | 峰值 RSS (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 | 103.189 | 162.567 | 10837.797 | 62620 / 62323 | 58191 / 57897 | 52.663 |
+| 1 | 213.978 | 164.430 | 10962.002 | 62617 / 62325 | 58191 / 57898 | 51.112 |
+
+两组均通过全部检查。Qwen/VAE 预热捕获 12/2 次，正式阶段新增 0/0 次。各有 16 次 HTTP 200 和 16 张有效 PNG，服务正常退出，无残留进程。跨 CPU 比较 16/16 张 PNG 字节一致。两组分别对照 R57（`c9662e7`），16/16 张 RGB 逐位一致，PSNR 为正无穷。相对 R55 的 16 张 RGB PSNR 最低 54.085 dB，平均 55.306 dB。
+
+## R56b 及之前历史版本归档
+
+以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R57-final 说明为准。
+
+**R56b** 面向一张 A3、两个逻辑 die、各 64 GiB HBM。[单图权重放置实验](experiments/v08/README.md) 对比主机文本层数和显存占用。[v0.7 Attention 与 DiT 实验](experiments/v07/README.md)记录算子计时、完整出图和数值验证。历史对照见 [v0.6 通信与融合](experiments/v06/README.md)、[10 层双缓冲](experiments/prefetch/README.md) 和 [v0.4 并发实验](experiments/README.md)。
 
 本分支参考 Ascend/model-agent 公开竞赛 PR 的调度思路。以下 PR 在本地快照中均为开放状态，代码库根许可为 BSD-3-Clause。这里独立实现文生图逻辑，未复制 PR 源码或使用其成绩。
 
@@ -382,7 +399,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed 42 --model MiniMax-H3-Image --output runs/alias.png
 ```
 
-本地测试使用 torch、Pillow、uvicorn。缺少上游源码时会跳过源码契约、拼图和双进程对照。双进程测试需要可用的 Gloo 传输层。`H3_TEST_4K=1` 为测试额外启用完整尺寸的合成像素对照，不参与服务启动。人工联调脚本会检查返回数量、PNG 完整性和尺寸，并把图片保存到 `runs/sample.png`。正式评测请另用官方 AI Perf 和 CLIPScore 脚本，保留同一提交的原始结果。
+本地测试使用 torch、Pillow、uvicorn。缺少上游源码时会跳过源码契约、拼图和双进程对照。双进程测试需要可用的 Gloo 传输层。`H3_TEST_4K=1` 在 unittest 中启用完整尺寸合成像素对照，在完整测试套件中还启用需要昇腾 NPU 的算子和图捕获测试。该变量不参与服务启动。人工联调脚本会检查返回数量、PNG 完整性和尺寸，并把图片保存到 `runs/sample.png`。正式评测请另用官方 AI Perf 和 CLIPScore 脚本，保留同一提交的原始结果。
 
 ## 交付清单
 
@@ -391,7 +408,9 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `start.sh`、`launch.py`、`serve.py` | 评测入口、并行参数、原生 HTTP 服务启动 |
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
 | `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
-| `tests/`、`smoke.py` | CPU 回归和可选单请求检查 |
+| `tests/`、`smoke.py` | CPU 回归、NPU 测试和可选单请求检查 |
+| `benchmarks_r3/`、`benchmarks_r8/` | 开发用基准脚本，含本地模型及提示词路径，服务启动不使用 |
+| `plugin/third_party/catlass`、`plugin/third_party/fa3` | 随仓库提供的华为 CATLASS 与 FA3 头文件，保留上游版权和修改声明。许可条款见各文件头（CANN Open Software License Agreement Version 2.0） |
 | `experiments/` | v0.4 至 v0.8 公开样例实验、复现命令及测试状态 |
 
 可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。

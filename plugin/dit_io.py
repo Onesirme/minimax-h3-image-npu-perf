@@ -49,7 +49,8 @@ def fuse_qkv_pack(attn, x, table, spans, scope):
                 return out
             offset = 0
             for group, (total, used, _) in zip(heads, requests, strict=True):
-                run_bsnd(group[0], group[1], group[2], out[offset:offset + used], used)
+                if not run_bsnd(group[0], group[1], group[2], out[offset:offset + used], used):
+                    return None
                 if used < total:
                     out[offset + used:offset + total].zero_()
                 offset += total

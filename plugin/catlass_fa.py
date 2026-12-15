@@ -96,9 +96,9 @@ def run_bsnd(q, k, v_fp16, out_bsnd, used):
         ws = torch.empty((need,), dtype=torch.uint8, device=dev)
         _ws[dev] = ws
     lib.launch((q, k, v_fp16, out_bsnd, ws), int(used), int(stride_s), int(heads), mode, cores)
-    if (used, stride_s, mode) not in _seen:
+    if "m12_active" not in _seen:
         print(f"[H3] M12 FA active used={used} stride={stride_s} heads={heads} cores={cores} mode={mode}", flush=True)
-        _seen.add((used, stride_s, mode))
+        _seen.add("m12_active")
     return True
 
 

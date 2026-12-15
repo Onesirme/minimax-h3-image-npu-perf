@@ -1,5 +1,11 @@
 """Optional placement for the frozen TP2 MiniMax image service."""
+import struct
+
 import torch
+
+
+def _fp32_hint_key(t_key):
+    return tuple(struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in t_key)
 
 
 def unanimous(hit, device):
@@ -25,6 +31,7 @@ class StepTable:
         self.used = 0
         self.fast_steps = {}
         self._step_hint = None
+        self._prefilled_signature = None
         # Versioned CPU masters also work when vLLM loaded inference tensors.
         with torch.inference_mode(False), torch.no_grad():
             for layer in layers.values():
@@ -39,26 +46,28 @@ class StepTable:
                     del old
 
     def set_step_hint(self, t_key):
-        self._step_hint = t_key
+        self._step_hint = None if t_key is None else _fp32_hint_key(t_key)
 
     def prepare(self, embedding):
         if torch.is_grad_enabled() or torch.compiler.is_compiling():
             raise RuntimeError("H3 AdaLN placement requires frozen eager inference")
         self.current = self.embedding = None
-        hint = self._step_hint
-        if hint is not None and embedding.ndim == 2 and len(embedding) == len(hint):
-            fast_key = (hint, str(embedding.device))
-            rows = self.fast_steps.get(fast_key)
-            if rows is not None:
-                self.hits += 1
-                self.embedding, self.current = embedding, rows
-                return
         signature = tuple(self.cache._signature(m) for m in self.layers.values())
-        if signature != self.signature:
+        if signature != self.signature or (self._prefilled_signature is not None
+                                           and signature != self._prefilled_signature):
             self.entries.clear()
             self.fast_steps.clear()
+            self._prefilled_signature = None
             self.used = 0
             self.signature = signature
+        hint = self._step_hint
+        if (self._prefilled_signature is not None and hint is not None
+                and embedding.ndim == 2 and len(embedding) == len(hint)):
+            fast_key = (hint, str(embedding.device))
+            if fast_key in self.fast_steps:
+                self.hits += 1
+                self.embedding, self.current = embedding, self.fast_steps[fast_key]
+                return
         settings = self.cache._numerical_settings(embedding.device.type)
         key = (self.digest(embedding), embedding.device, settings)
         rows = self.entries.get(key)
@@ -88,8 +97,6 @@ class StepTable:
                 self.entries[key] = rows
                 self.used += size
         self.embedding, self.current = embedding, rows
-        if hint is not None and embedding.ndim == 2 and len(embedding) == len(hint):
-            self.fast_steps[(hint, str(embedding.device))] = rows
 
     def project(self, name, module, embedding, compute):
         if embedding is not self.embedding or module is not self.layers[name]:
@@ -99,14 +106,12 @@ class StepTable:
     def prefill(self, embed, sigmas, device):
         # Startup dummy requests can contain references and use only a
         # prefix of the real grid. Pure text requests have one unique t.
+        self.set_step_hint(None)
         for sigma in sigmas[:-1]:
-            t_val = round(float(1.0 - sigma), 7)
             step = torch.tensor([1.0 - sigma], dtype=torch.float32, device=device)
-            self.set_step_hint((t_val,))
-            try:
-                self.prepare(embed(step))
-            finally:
-                self.set_step_hint(None)
+            self.prepare(embed(step))
+            self.fast_steps[(_fp32_hint_key((1.0 - sigma,)), str(device))] = self.current
+        self._prefilled_signature = self.signature
         self.current = self.embedding = None
 
     def finish(self):

@@ -1,13 +1,10 @@
 """Wave-local 0-ULP step fast path for MiniMax-H3 DiT (M27b).
 
-Strictly scoped to steps 0..N-1 of ONE single denoise wave (cleared on every
-pdd_step == 0, on pdd_step is None, and on wave end via table.finish()):
-  1. Zero-sync StepTable hint using CPU unique_timesteps (eliminates 2x NPU->CPU
-     sync + SHA256 + HCCL all_reduce.item() pipeline drains per step).
-  2. Wave-local static RoPE table (built once at step 0, reused steps 1..5).
-  3. Wave-local text_embed (condition_proj + token_refiner do not depend on x or t;
-     built once at step 0, reused steps 1..5 — 0-ULP bit-exact).
-  4. Contiguous disjoint slice_copy replacing torch.zeros + 3x atomic index_add_
+Clear wave-local state on step zero, a missing step, exceptions and finish_wave().
+  1. Use exact FP32 timestep hints for the startup-prefilled AdaLN grid.
+  2. Reuse only static RoPE geometry and validated spans within a wave.
+     Run condition_proj and token_refiner on every step for every batch size.
+  3. Contiguous disjoint slice_copy replacing torch.zeros + 3x atomic index_add_
      when audio is empty and text_pos/img_pos partition [0, seq_len) cleanly.
 ZERO cross-request caching. 100% pure BF16/FP32 bit-exact.
 """
@@ -127,23 +124,16 @@ def install_step_fast(model, table=None):
         x_rows = x.view(-1, x.shape[-1]).index_select(0, img_pos).to(torch.float32)
         video_embed, _ = model.video_patch_proj(x_rows)
 
-        # Text refiner is strictly invariant across steps 0..N-1 of the same wave
-        # Packed image waves have a dense audio placeholder but no audio positions.
-        # Keep the original per-step refiner calls for those inputs.
         packed = audio_x.shape[0] != 0
-        text_bf16 = None if packed else state["text_embed"]
-        if text_bf16 is None:
-            text_rows = text_embeddings_selected.to(device=device, dtype=torch.bfloat16)
-            te, _ = model.condition_proj(text_rows)
-            te = model.token_refiner(
-                te,
-                cu_seqlens=refiner_cu_seqlens,
-                max_seqlen=refiner_max_seqlen,
-                num_requests=num_requests,
-            )
-            text_bf16 = te.to(torch.bfloat16)[: text_pos.shape[0]].contiguous()
-            if not packed:
-                state["text_embed"] = text_bf16
+        text_rows = text_embeddings_selected.to(device=device, dtype=torch.bfloat16)
+        te, _ = model.condition_proj(text_rows)
+        te = model.token_refiner(
+            te,
+            cu_seqlens=refiner_cu_seqlens,
+            max_seqlen=refiner_max_seqlen,
+            num_requests=num_requests,
+        )
+        text_bf16 = te.to(torch.bfloat16)[: text_pos.shape[0]].contiguous()
 
         spans = state["spans"]
         if spans is not None:
@@ -224,7 +214,7 @@ def install_step_fast(model, table=None):
         if table is not None and hasattr(table, "set_step_hint") and getattr(table, "_step_hint", None) is None:
             ut = kwargs.get("unique_timesteps")
             if torch.is_tensor(ut) and ut.device.type == "cpu":
-                t_key = tuple(round(float(v), 7) for v in ut.reshape(-1).tolist())
+                t_key = tuple(float(v) for v in ut.reshape(-1).tolist())
                 table.set_step_hint(t_key)
                 t_hint_set = True
 

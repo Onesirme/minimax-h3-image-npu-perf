@@ -2,6 +2,7 @@
 from contextvars import ContextVar
 from functools import wraps
 
+import atexit
 import os
 
 import torch
@@ -28,12 +29,12 @@ def peer_hbm_enabled():
 
 def p2p_chunks(rows, is_fc2=False):
     if rows <= 20000:
-        return int(os.getenv("H3_P2P_CHUNKS_B1", "2"))
+        return max(1, int(os.getenv("H3_P2P_CHUNKS_B1", "2")))
     if rows <= 35000:
         key = "H3_P2P_CHUNKS_B2_FC2" if is_fc2 else "H3_P2P_CHUNKS_B2_OUT"
-        return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "3")))
+        return max(1, int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B2", "3"))))
     key = "H3_P2P_CHUNKS_B3_FC2" if is_fc2 else "H3_P2P_CHUNKS_B3_OUT"
-    return int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4")))
+    return max(1, int(os.getenv(key, os.getenv("H3_P2P_CHUNKS_B3", "4"))))
 
 
 def peer_hbm_slices(n, chunks, taper=False):
@@ -81,7 +82,7 @@ def peer_hbm_plan(n, is_fc2=False, full_aiv=48):
         tapered = not wide_b2
         chunks = 8 if batch == 1 else 14 if wide_b2 else 16
 
-    chunks = int(os.getenv(f"H3_PEER_CHUNKS_B{batch}_{op}", str(chunks)))
+    chunks = max(1, int(os.getenv(f"H3_PEER_CHUNKS_B{batch}_{op}", str(chunks))))
     mid = int(os.getenv(f"H3_PEER_{op}_AIV", str(mid)))
     taper = os.getenv(f"H3_PEER_{op}_TAPER", "1" if tapered else "0")
     if batch == 2:
@@ -182,7 +183,7 @@ class PeerHBMContext:
             ok1 = False
         g1 = [None, None]
         dist.all_gather_object(g1, {"ok": ok1, "dev": my_dev, "aiv": full_aiv}, group=comm_group)
-        if not all(x and x["ok"] for x in g1):
+        if not all(x and x["ok"] for x in g1) or g1[0]["aiv"] != g1[1]["aiv"]:
             return None
         peer_dev = int(g1[peer]["dev"])
         if my_dev == peer_dev:
@@ -236,9 +237,10 @@ class PeerHBMContext:
             loc_bufs.clear()
 
         g2 = [None, None]
-        payload2 = {"ok": ok2, "bufs": loc_keys, "ready": my_ready_keys, "done": my_done_keys} if ok2 else {"ok": False}
+        payload2 = {"ok": ok2, "max_rows": rows_cap, "bufs": loc_keys,
+                    "ready": my_ready_keys, "done": my_done_keys}
         dist.all_gather_object(g2, payload2, group=comm_group)
-        if not all(x and x["ok"] for x in g2):
+        if not all(x and x["ok"] for x in g2) or g2[0]["max_rows"] != g2[1]["max_rows"]:
             cleanup_local()
             return None
 
@@ -292,8 +294,10 @@ class PeerHBMContext:
 
         print(f"[H3] peer_hbm_gate active rank={rank} dev={my_dev}->{peer_dev} aiv={full_aiv} "
               f"max_rows={rows_cap} sio={use_sio} attr_rc={attr_rcs}", flush=True)
-        return cls(lib, loc_bufs, peer_ptrs, peer_keys, my_ready, peer_ready,
-                   my_done, peer_done, full_aiv, rows_cap)
+        ctx = cls(lib, loc_bufs, peer_ptrs, peer_keys, my_ready, peer_ready,
+                  my_done, peer_done, full_aiv, rows_cap)
+        atexit.register(ctx.close)
+        return ctx
 
 
 def project_chunks(x, weight, reduce_async, chunks, mm_fn=None, out_dim=None):
@@ -319,7 +323,7 @@ consumer = ContextVar("h3_gate_consumer", default=None)
 
 def gate_enabled():
     return (all(os.getenv(k) == "1" for k in ("H3_GATE_OVERLAP", "H3_GATE_PAD", "H3_CHAIN"))
-            and int(os.getenv("H3_REDUCE_CHUNKS", "12")) >= 2)
+            and max(1, int(os.getenv("H3_REDUCE_CHUNKS", "12"))) >= 2)
 
 
 _probe_counts = {}
@@ -504,6 +508,7 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
         eps_f = float(eps)
     last = len(slices) - 1
     main = torch.npu.current_stream()
+    done_recorded = False
     try:
         if post_cb is not None:
             peer_ctx.ev_start.record(main)
@@ -543,6 +548,7 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
             if strassen_state is not None:
                 post_cb("chunk", strassen_state, y, n, av_tail)
             ev_done.record(side)
+            done_recorded = True
         if strassen_state is not None:
             y._h3_strassen_state = strassen_state
         peer_ctx.used[bi] = True
@@ -550,7 +556,8 @@ def project_gated_peer(x, weight, args, side, peer_ctx, mm_fn=None, post_cb=None
         side.synchronize()
         raise
     finally:
-        main.wait_event(ev_done)
+        if done_recorded:
+            main.wait_event(ev_done)
     return o if args is None else (o, y)
 
 
@@ -691,27 +698,27 @@ def enable_overlap(pipeline, chunks):
                         if peer_ctx is not None and peer_ctx.can_run(
                                 args[0], args[1], args[2], args[3], args[4], args[5]):
                             pair = project_gated_peer(x, layer.weight, args, ctx[2], peer_ctx, mm_fn=mm_fn, post_cb=(ctx[3] if len(ctx) > 3 else None))
-                            if (name, len(x), "peer_hbm") not in seen:
+                            if "tp_active" not in seen:
                                 sls, av_m, av_t = peer_hbm_plan(len(x), is_fc2=is_fc2, full_aiv=peer_ctx.full_aiv)
                                 print(f"[H3] peer_hbm_overlap {name} chunks={len(sls)} rows={len(x)} "
                                       f"aiv={av_m}/{av_t}", flush=True)
-                                seen.add((name, len(x), "peer_hbm"))
+                                seen.add("tp_active")
                             return (pair, None) if layer.return_bias else pair
                         if comm_stream is None:
                             comm_stream = torch.npu.Stream()
                         p_ch = p2p_chunks(len(x), is_fc2=is_fc2)
                         pair = project_gated_p2p(x, layer.weight, p2p_swap, p_ch, args, ctx[2], p2p_scratch,
                                                  comm=comm_stream, mm_fn=mm_fn)
-                        if (name, p_ch, "p2p") not in seen:
+                        if "p2p_active" not in seen:
                             print(f"[H3] p2p_gate_overlap {name} chunks={p_ch} rows={len(x)}", flush=True)
-                            seen.add((name, p_ch, "p2p"))
+                            seen.add("p2p_active")
                         return (pair, None) if layer.return_bias else pair
                     pair = project_gated(x, layer.weight,
                                          lambda z: dist.all_reduce(z, group=group, async_op=True),
                                          actual, args, ctx[2], mm_fn=mm_fn)
-                    if (name, actual) not in seen:
+                    if "gate_active" not in seen:
                         print(f"[H3] gate_overlap {name} chunks={actual} rows={len(x)}", flush=True)
-                        seen.add((name, actual))
+                        seen.add("gate_active")
                     return (pair, None) if layer.return_bias else pair
             y = project_chunks(x, layer.weight,
                                lambda z: dist.all_reduce(z, group=group, async_op=True), actual, mm_fn=mm_fn, out_dim=w_shape[0])

@@ -4,13 +4,16 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
-extern "C" int r24(void*, uint8_t**, const int*, float, int);
+extern "C" int r24cores();
+extern "C" int r24(void*, uint8_t**, const int*, float, int, int);
 
 static PyObject* launch(PyObject*, PyObject* args) {
     PyObject *tensors, *dims;
     float eps;
     int fp16;
-    if (!PyArg_ParseTuple(args, "OOfi", &tensors, &dims, &eps, &fp16)) return nullptr;
+    int cores = 0;
+    if (!PyArg_ParseTuple(args, "OOfi|i", &tensors, &dims, &eps, &fp16, &cores)) return nullptr;
+    if (cores < 0 || cores > r24cores()) return PyErr_Format(PyExc_ValueError, "invalid cores");
     if (!PyTuple_Check(tensors) || PyTuple_GET_SIZE(tensors)!=9 ||
         !PyTuple_Check(dims) || PyTuple_GET_SIZE(dims)!=9)
         return PyErr_Format(PyExc_ValueError, "expected nine tensors and nine dimensions");
@@ -26,12 +29,11 @@ static PyObject* launch(PyObject*, PyObject* args) {
         p[i] = static_cast<uint8_t*>(THPVariable_Unpack(obj).data_ptr());
     }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
-    at_npu::native::OpCommand::RunOpApi("R24QkvPack", [p,stream,meta,eps,fp16]() mutable -> int {
-        return r24(stream,p.data(),meta.data(),eps,fp16);
+    at_npu::native::OpCommand::RunOpApi("R24QkvPack", [p,stream,meta,eps,fp16,cores]() mutable -> int {
+        return r24(stream,p.data(),meta.data(),eps,fp16,cores);
     });
     Py_RETURN_NONE;
 }
-extern "C" int r24cores();
 static PyObject* cores(PyObject*,PyObject*) { return PyLong_FromLong(r24cores()); }
 
 extern "C" {

@@ -289,7 +289,7 @@ def install(mlp):
                 for s, e, hm, dst in spans:
                     lib.strassen_apre((x, ws['ws_a']), ws['cap_hm'], s, dst, hm, full_aiv, 0, hm,
                                       *((e - s,) if bounded else ()))
-            key = ('strassen', len(x), len(spans), state is not None)
+            key = "fc1_active"
             if key not in _seen:
                 print(f'[H3] Strassen-Winograd FC1+SwiGLU active rows={len(x)} imgs={len(spans)} '
                       f'overlap={state is not None} cores={cores}', flush=True)
@@ -336,7 +336,7 @@ def install(mlp):
                 print(f'[H3] CATLASS FC1 fallback shape={tuple(z.shape)} contig={z.is_contiguous()}', flush=True)
                 _seen.add('fallback')
             return mlp.act_fn(torch.mm(x, unpack(w).t()))
-        key = (len(x), len(z))
+        key = "mm_active"
         if key not in _seen:
             print(f'[H3] CATLASS FC1+SwiGLU active rows={len(x)} padded={len(z)} cores={cores}', flush=True)
             _seen.add(key)
@@ -391,9 +391,9 @@ def install_mm(layer):
 
     layer._h3_m25_mm = mm_into
     layer._h3_m25_unpack = lambda: unpack_nz(w)
-    if ('m25', k) not in _seen:
+    if "m25_active" not in _seen:
         print(f'[H3] CATLASS AIC-only GEMM active shape=({n}, {k}) cores={cores}', flush=True)
-        _seen.add(('m25', k))
+        _seen.add("m25_active")
     return True
 
 

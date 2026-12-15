@@ -115,7 +115,8 @@ def test_step_zero_abort(monkeypatch, use_table):
     def fail(**kwargs):
         assert state["active"] and state["rope"] is kwargs["rope_table"]
         assert state["spans"] is not None
-        state["text_embed"] = object()
+        assert state["text_embed"] is None
+        state["text_embed"] = object()  # Simulate dirty state before an abort.
         raise RuntimeError("step zero")
 
     model = NS(forward=fail, _embed=lambda: None, prepare_rope_table=lambda *a, **kw: object())

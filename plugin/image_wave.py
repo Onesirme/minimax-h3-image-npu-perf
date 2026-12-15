@@ -63,7 +63,7 @@ def text_pair(pipeline, parsed, image):
     from text_fusion import install_text_fusion
     install_text_fusion(pipeline)
     encoder = pipeline.text_encoder
-    if (os.getenv("H3_PAIR_TEXT", "1") == "0" or getattr(pipeline, "_h3_pair_text_disabled", False)
+    if (os.getenv("H3_PAIR_TEXT", "1") == "0"
             or pipeline.text_encoder_tp_size != 2
             or getattr(pipeline, "_model_cpu_offload_modules", None)
             or pipeline._uses_manual_component_offload(encoder)):
@@ -83,7 +83,7 @@ def text_pair(pipeline, parsed, image):
     states = image._broadcast_tensor(states, dtype=torch.bfloat16, device=pipeline.device)
     print(f"[H3] shared encoder batch={tuple(ids.shape)}", flush=True)
     result = [(states[i, :length], tags) for i, (_, tags, length) in enumerate(presentations)]
-    if os.getenv("H3_CHECK_TEXT") == "1" and not getattr(pipeline, "_h3_checked_text", False):
+    if os.getenv("H3_CHECK_TEXT") == "1":
         refs = []
         ok = True
         for idx, ((state, tags), item) in enumerate(zip(result, parsed)):
@@ -106,26 +106,10 @@ def text_pair(pipeline, parsed, image):
                   f"max_abs_diff={diff:.4f} cos={cos:.8f} rel_l2={rel_l2:.6e} max_ulp_sig={max_ulp}", flush=True)
             if cos < 0.9999 or max_ulp > 4:
                 ok = False
-        pipeline._h3_checked_text = True
         if not ok:
-            pipeline._h3_pair_text_disabled = True
             print("[H3] text_pair REJECTED -> fallback serial _encode_text", flush=True)
             return refs
     return result
-
-
-_PACKED_CACHE = {}
-
-
-def _get_packed(image, length, h, w):
-    key = (length, h, w)
-    cached = _PACKED_CACHE.get(key)
-    if cached is None:
-        cached = image.minimax_h3_packed_sequence_ref2va_blocks(
-            text_len=length, latent_t=1, latent_h=h, latent_w=w, audio_t=0, ref_blocks=[],
-            seq_len=image._image_packed_seq_len(length + h * w // 4))
-        _PACKED_CACHE[key] = cached
-    return cached
 
 
 def encode(pipeline, parsed, image, text, noise_npu=None):
@@ -136,7 +120,9 @@ def encode(pipeline, parsed, image, text, noise_npu=None):
         noise_npu = pipeline._noise_rows(rng, h, w).to(device=pipeline.device, dtype=torch.float32)
     hidden, tags = text
     length = hidden.shape[0]
-    packed = _get_packed(image, length, h, w)
+    packed = image.minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=length, latent_t=1, latent_h=h, latent_w=w, audio_t=0, ref_blocks=[],
+        seq_len=image._image_packed_seq_len(length + h * w // 4))
     tokens = packed["token_tags"].clone()
     tokens[packed["text_pos"].view(-1)] = tags
     branch = image.MiniMaxH3DenoiseBranch(packed=packed, text_embeddings=hidden,
@@ -284,7 +270,7 @@ def denoise_pair(pipeline, parsed, image):
                 if step:
                     _update_wave_kwargs(args, rows, t_val)
                 if table is not None and hasattr(table, "set_step_hint"):
-                    table.set_step_hint((round(float(t_val), 7),))
+                    table.set_step_hint((float(t_val),))
                 try:
                     velocity, _ = pipeline.transformer(pdd_step=step, **args)
                 finally:
@@ -481,6 +467,8 @@ def register_pair():
         singles = [type(request)(requests=[req]) for req in request.requests]
         parsed = [self._parse_request(single) for single in singles]
         if (not 2 <= len(parsed) <= int(os.environ["H3_WAVE"]) or any(p["references"] or p["output_type"] == "latent" for p in parsed)
+                or not all(p.get("guidance_scale", 1.0) == 1.0 for p in parsed)
+                or len(image.minimax_h3_image_run_sigmas(self.pdd_sigmas)) - 1 != parsed[0]["steps"]
                 or any(parsed[0][k] != p[k] for p in parsed[1:] for k in ("width", "height", "steps", "canvas"))):
             return [original(self, s) for s in singles]
         print(f"[H3] paired DiT: requests={len(parsed)} steps={parsed[0]['steps']} canvas={parsed[0]['canvas']}", flush=True)
