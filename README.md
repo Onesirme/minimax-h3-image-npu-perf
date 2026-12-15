@@ -1,4 +1,5 @@
 ---
+license: apache-2.0
 hardware: NPU
 tags:
   - NPU
@@ -46,7 +47,7 @@ tags:
 | `H3_TEXT_FUSION`、`H3_TEXT_ATTN_NZ`、`H3_TEXT_PEER_HBM`、`H3_TEXT_GRAPH` | 1 | Qwen 融合、注意力 NZ 权重、跨 die 归约、图重放。图要求主机文本层为 0、层数为偶数，每层 QKV、O、GateUp、Down 投影无偏置且权重均在 NPU |
 | `H3_SHM_RING`、`H3_RGB_SHM` | 1 | IPC 环形槽与 RGB 文件传递。12 个 64 MiB 槽按代次和读者计数保护，空闲空间不足总量 1.5 倍、预分配失败或全忙时回退普通 IPC |
 | `H3_DIRECT_PNG`、`H3_STORED_PNG`、`H3_FUSED_PNG` | 1、1、0 | 直接编码 RGB、无压缩 DEFLATE 块、可选融合编码 |
-| `H3_FAST_JSON`、`H3_ASYNC_POSTPROC` | 1 | JSON/Base64 拼接及异步后处理 |
+| `H3_FAST_JSON`、`H3_FAST_JSON_CHUNK_BYTES`、`H3_ASYNC_POSTPROC` | 1、4194304、1 | JSON/Base64 拼接、流式 Base64 响应单块上限（默认 4 MiB；非正数或非法值时单块直发整段视图）及异步后处理 |
 | `H3_POSTPROC_WORKERS`、`H3_POSTPROC_PACE_MS` | 1/8/16 核为 1/3/3，单线程 400 ms，多线程 0 ms | 后处理并发与让行时间。有效核数取亲和性、可读 cgroup v2 各级配额与 v1 CPU 配额的最小值 |
 
 ### DiT、通信与解码
@@ -134,6 +135,18 @@ R57 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留
 
 两组均通过全部检查。Qwen/VAE 预热捕获 12/2 次，正式阶段新增 0/0 次。各有 16 次 HTTP 200 和 16 张有效 PNG，服务正常退出，无残留进程。跨 CPU 比较 16/16 张 PNG 字节一致。两组分别对照 R57（`c9662e7`），16/16 张 RGB 逐位一致，PSNR 为正无穷。相对 R55 的 16 张 RGB PSNR 最低 54.085 dB，平均 55.306 dB。
 
+### 官方平台评测记录与合规自查（规则 I.1–I.5、II.1–II.4）
+
+- **官方平台基线复核（`R57-final`，提交 `318958c`）**：
+  - **精度评测（CLIPScore）**：平均 **`0.389882`**（达标门槛 `≥ 0.375`），10 题明细：`anime-0341` `0.356910`、`concept-art-0468` `0.481736`、`paintings-0102` `0.263180`、`photo-0680` `0.378420`、`landscape-0001` `0.377901`、`still-life-0001` `0.394986`、`animals-0001` `0.376701`、`architecture-0001` `0.450734`、`illustration-0001` `0.422514`、`objects-0001` `0.395740`。
+  - **性能评测（AI Perf）**：预热 1 张、正式 15 张，正式耗时 **`206.946 s`**（吞吐 `4.348 张/分钟`，平均请求延迟 `63420.31 ms`，P50 `68835.49 ms`，P95 `69103.63 ms`，请求错误 `0`，16 张 `50,339,652 B` 无损 PNG），官方得分 **`65.509`**。
+- **`main (R59-s1)` 对照说明**：`R59-s1` 在 `R57-final` 基础上仅叠加 4 项 `0-bit` 优化；开发机 `1+15` 实测 16/16 张 4K RGB 与 `R57-final` 逐位一致（`PSNR = inf`），8 核端到端耗时由 `162.567 s` 降至 `161.743 s`（`-0.824 s`）。`R59-s1` 最终官方耗时与 CLIPScore 以本次平台评测结果为准。
+- **规则 II.1–II.4 逐项声明**：
+  1. **权重格式与布局（II.1）**：仓库不含任何模型权重或离线转换权重；DiT QKV/FC1 象限切分、`FRACTAL_NZ` 及 VAE 98 线性层重排均在启动或首次加载时直接由官方挂载权重在线无损生成，逆变换可逐位（0 ULP）还原官方权重。
+  2. **算子与精度（II.2）**：全程保持官方基线 BF16/FP16 输入与 FP32 累加，保留模型原生 FP32 投影；严格零量化（无 INT8/FP8/MXFP8、无权重量化、无动态量化、无算子内部临时量化）；上表已列出所有修改模块及数值路径。
+  3. **通用缓存与框架（II.3）**：仅复用与具体请求无关的算子编译产物（`H3_ASCENDC_CACHE`、`H3_PNG_CACHE`）、固定时间步 AdaLN 常量表以及全零输入捕获的 Qwen/VAE NPUGraph（每次重放覆盖输入并复制输出），绝不跨请求复用提示词、噪声、特征或结果。
+  4. **服务与后处理（II.4）**：`start.sh` 一键启动标准 OpenAI 兼容文生图服务，全部 111 个 `H3_*` 环境变量及默认取值、生效范围均已在上文披露；全程按请求执行 6 步 50 层稠密计算并输出 4096×4096 无损 PNG。
+
 ## R56b 及之前历史版本归档
 
 以下实验、默认值和测量结果均按当时版本保留。当前运行配置与精度以上述 R59-s1 说明为准。
@@ -166,7 +179,7 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 
 ## 实现与精度
 
-### R55 双 die 默认路径与复核（规则 II.1–II.4，#279 第 7 项）
+### R55 双 die 默认路径与复核（规则 II.1–II.4）
 
 1. **权重与精度**。使用官方权重。BF16 象限与 NZ 布局均可逐位还原，矩阵乘使用 BF16/FP16 输入和 FP32 累加，保留原模型的 FP32 投影。无量化或有损权重。浮点运算顺序变化可能影响舍入。
 2. **完整计算与隔离**。每图执行 6 步、全部 50 层及所有有效 token 的稠密注意力。沿用 R52 的逐图半区边界与尾行处理，不剪枝、不跳步、不跨请求复用特征或结果。
@@ -176,13 +189,13 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 6. **图捕获与后处理**。预热时用全零输入捕获 Qwen 四个序列桶和 VAE 32 块解码图，每次重放覆盖输入。`fast_json._workers()` 按 CPU 亲和性及 cgroup 配额选择线程，支持嵌套 cgroup v2。默认三图合批时，1–2、3–5、6–16 个可用 CPU 分别使用 1、2、3 个线程。单线程默认等待窗口 400 ms，多线程为 0 ms，输出无损 PNG。
 7. **复现**。服务与客户端分别在同一组 CPU（0 或 0–15）上运行。按上文启动，先预热一张 4K 图片，再以并发 5 发送 15 个不同请求。核对 16 张 PNG、参考图 PSNR、分阶段 HBM、后处理线程数和等待窗口，以及正式阶段 Qwen 与 VAE 新增捕获数均为零。
 
-### R53 双 die 默认路径（规则 II.1–II.4，#279 第 7 项）
+### R53 双 die 默认路径（规则 II.1–II.4）
 
 - **M44 输入与输出**。默认启用 `H3_STEP_FAST=1`。`plugin/step_fast.py` 保持 `video_patch_proj` 每步使用严格 FP32 输入和投影，写入 BF16 嵌入时才转换。打包图像逐步执行文本细化，校验文本和图像行区间互不重叠且在界内，只对填充间隙写零。`plugin/block_chain.py` 通过 `ascendc_queue.cpp` 调用 `ascendc_ops.cpp` 的 AIV_ONLY 内核 `H3BoundaryNorm`，融合首层 AdaLN 的归一化与调制。末层将门控残差、最终 RMSNorm 与调制合并，保留 BF16 舍入边界，再将 FP32 输出交给原有 PDD 投影。形状、索引或输出头不匹配时保留原路径。
 - **M45d 解码**。`plugin/vae_ascendc.py` 默认启用 `H3_VAE_OUT_RESSCALE=1` 和 `H3_VAE_W2_RESSCALE=1`。`vae_fusion.py` 无损重排 OUT、W2 的 BF16 权重为可逆 NZ 布局，偏置扩展为 FP32。`vae_queue.cpp` 在当前流提交 `vae_fused_gemm.cpp` 的 `H3VaeProjResScale`。各行列块并行投影，配对向量核完成模型自带的逐通道残差乘加，乘积与和分别按 BF16 舍入。双缓冲槽通过跨核标志同步后复用。`vae_ops.cpp` 的 `H3VaeRmsOnly` 以 FP32 归约，按需为相邻子层计算 RMSNorm。
 - **精度与隔离**。保留原模型指定的 FP32 投影，稠密主干使用 BF16/FP16 和 FP32 累加。每图完整执行 6 步、全部层与有效 token，不量化、不做二次幂或逐行缩放、不稀疏化、不跨请求缓存。沿用全零输入预热捕获和每次重放前覆盖输入的流程，正式阶段要求 Qwen 和 VAE 捕获数均为零。核数由设备查询和运行时限额决定，按 `GetBlockNum()` 分工，不写死 AIC/AIV 数。通过 `tests/test_m44_dit_misc.py` 复核逐图扰动、填充和精度，通过 `tests/test_m45_vae_w2_resscale.py` 检查 NZ 权重逐位还原。
 
-### R52 双 die 默认路径（规则 II.1–II.4，#279 第 7 项）
+### R52 双 die 默认路径（规则 II.1–II.4）
 
 - **M38c 逐图处理尾行**。在 R51 的增量 `strassen_prep`、`ws_a_fc2` 和 20 AIC 双图/三图 QKV `(1,6)` 调度上，`plugin/catlass_fc1.py` 与 `plugin/catlass_qkv.py` 向队列传入每张图的真实行数 (n)。当 `n >= 256` 时，原生 bounded 路径的 FC1 半区取 `16 * ceil(n / 32)` 行，QKV 半区取 `ceil(n / 2)` 行。`m9_fc1.cpp`、`r24_qkv.cpp` 在每张图内限定上、下半区的读取和写回。奇数行或不满块时缺失的配对行按零处理，所有有效行均参与计算。支持的 4K Strassen 路径省去单独的 `fc1_tail` 和 QKV `mode=2` 尾块发射及每层合计约 269 MB 的权重重读。无准备状态的首层 QKV 仍用 `mode=3`。下文 R51 的半区向下取整公式仅适用于旧版队列。
 - **M42/M42f 解码**。默认 `H3_VAE_W1_SWIGLU=1`、`H3_VAE_QKV_PACK_FUSED=1`。`plugin/vae_w1_swiglu.cpp` 的 `H3VaeW1SwiGLU` 融合 W1 投影与 SwiGLU，`plugin/vae_fused_gemm.cpp` 的 `H3VaeQkvPackFused` 融合 QKV 投影、Q/K 归一化、RoPE 和输出排布。两者使用 CATLASS `MIX_AIC_1_2`，`vae_ops.cpp` 合并向量访存。`vae_ascendc.py` 对这三个源文件、`vae_queue.cpp` 和 `vae_build.sh` 计算 SHA-256 缓存键，启动时由 `launch.py` 构建并加载 `_h3_vae_ext.so`。设备和运行时限额共同决定发射核数，使用 `GetCoreNumAic()`、设备 AIV 查询和 `GetBlockNum()`，不固定 20/24 AIC 或 40/48 AIV。
@@ -390,8 +403,8 @@ Linux CPU 回归共 21 项通过。双进程 Gloo 测试将 441 个合成 BF16 �
 
 | 官方指标 | 条件 | 当前状态 |
 | --- | --- | --- |
-| CLIPScore | 同批样本对照，门槛 ≥ 0.375 | 未实测，尚无法判定达标 |
-| AI Perf 端到端耗时 | 官方脚本、aiperf 0.14.0、平台题库 | 待复评 |
+| CLIPScore | 官方 10 题精度评测，门槛 ≥ 0.375 | `R57-final`（`318958c`）实测 **0.389882**（达标）；`R59-s1` 16/16 张 4K RGB 与其逐位一致（`PSNR = inf`），本次 `R59-s1` 以平台复评为准 |
+| AI Perf 端到端耗时 | 官方脚本、1 预热 + 15 正式、平台题库 | `R57-final`（`318958c`）实测 **206.946 s**（`65.509 分`，0 错误）；`R59-s1` 开发机 8 核实测再降 `-0.824 s`，本次 `R59-s1` 以平台复评为准 |
 
 ### 复现
 
@@ -416,7 +429,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | --- | --- |
 | `start.sh`、`launch.py`、`serve.py` | 评测入口、并行参数、原生 HTTP 服务启动 |
 | `plugin/` | 推理优化和离线插件注册信息，须保留完整目录 |
-| `README.md` | 方案、复现方法、局部数值对照，待补官方精度 |
+| `README.md` | 方案说明、环境变量全量披露、算子精度与合规声明、复现方法及开发机/官方评测记录 |
 | `tests/`、`smoke.py` | CPU 回归、NPU 测试和可选单请求检查 |
 | `benchmarks_r3/`、`benchmarks_r8/` | 开发用基准脚本，含本地模型及提示词路径，服务启动不使用 |
 | `plugin/third_party/catlass`、`plugin/third_party/fa3` | 随仓库提供的华为 CATLASS 与 FA3 头文件，保留上游版权和修改声明。许可条款见各文件头（CANN Open Software License Agreement Version 2.0） |
