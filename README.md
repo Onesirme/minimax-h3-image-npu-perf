@@ -7,7 +7,67 @@ tags:
 
 # MiniMax-H3-Image 昇腾 A3 文生图推理优化
 
-[昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish)
+> [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish) ｜ 镜像仓库：[GitHub](https://github.com/Onesirme/minimax-h3-image-npu-perf) · [AtomGit](https://ai.atomgit.com/A_Yang666/minimax-h3-image-npu-perf)
+
+## 最终成绩与核心亮点
+
+本项目面向**单张华为昇腾 Atlas 800T A3（双逻辑 die，TP2）**，针对 4K（`4096×4096`）文生图模型 **MiniMax-H3-Image** 进行全栈推理优化，在**严格零量化（纯 BF16/FP16 输入 + FP32 累加）、完整 6 步去噪、50 层 DiT 全量稠密注意力、无损 PNG 输出**的合规约束下，最终在赛事官方评测取得 **`65.944 分`**（对应提交 `355606b` / `R59-s1`）：
+
+- **最终官方成绩**：**`65.944 分`**（按赛事官方评分公式 `Score = 100 - T_15 / 6` 折算，15 张 `4096×4096` 无损 PNG 正式评测总耗时约 **`204.34 s`**、单图约 **`13.62 s`**、吞吐约 **`4.40 张/分钟`**）；较早期双 die 版本 `v0.7`（`339.19 s` / `43.468 分`）提速 **`1.66×`**，总分提升 **`+22.476 分`**。
+- **质量与零误差保证**：官方 `R57-final`（`318958c`）10 题平均 **`CLIPScore = 0.389882`**（达标门槛 `≥ 0.375`）、请求错误 `0`；最终提交 `R59-s1` 在其基础上仅叠加 4 项 `0-bit` 优化，开发机 16/16 张 4K RGB 像素与 `R57-final` **逐位一致（`PSNR = inf`）**。
+- **开发机端到端实测（24 AIC / 48 AIV，并发 5）**：15 张不同 4K 图像正式总耗时 **`161.743 s`**（8 核，平均 **`10.783 s/图`**）/ **`164.924 s`**（1 核，平均 **`10.995 s/图`**）；1/8/16 核独立空缓存 5/5 扩展冷编译全通过，423/423 单元测试全通过。
+
+### 官方评测演进记录
+
+| 阶段 / 版本 | 官方 15 张 4K 耗时 | 平均吞吐（单图耗时） | 官方 CLIPScore | 官方得分 | 核心优化里程碑 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `v0.7`（早期双 die） | `339.19 s` | `2.653 张/分`（`22.61 s`） | `0.394643` | `43.468` | 双 die TP2 + FRACTAL_NZ + Laser IO + Triton RoPE |
+| `v1.1`（`e7ca818`） | `280.59 s` | `3.207 张/分`（`18.71 s`） | `0.394643` | `53.235` | 请求级合批 + DiT 块链融合 + 计算通信重叠 |
+| `v1.1+` | `278.12 s` | `3.236 张/分`（`18.54 s`） | `0.394643` | `53.647` | 双 die 调度与分块重叠进一步调优 |
+| `R39b / R40` | `213.84 s` | `4.208 张/分`（`14.26 s`） | `0.393734` | `64.360` | 自研 AscendC/CATLASS 算子 + Peer-HBM SIO + M12 FA + VAE 32 块图捕获 + 4K 极速后处理 |
+| `R44b`（`643cae9`） | `208.58 s` | `4.314 张/分`（`13.91 s`） | `0.389787` | `65.237` | 纯 BF16 Strassen-Winograd QKV/FC1 + Qwen3-VL 共享池全零预捕获 NPUGraph |
+| `R57-final`（`318958c`） | `206.95 s` | `4.348 张/分`（`13.80 s`） | `0.389882` | `65.509` | M36g/h 多文档 FA + 全链路 AscendC VAE + 精确 HWC RGB 拼图 + 20/40 AIV 自适应 PeerHBM |
+| **`R59-s1`（`355606b`，最终版）** | **约 `204.34 s`**\* | **约 `4.40 张/分`（`13.62 s`）**\* | **与 `R57-final` 16/16 逐位一致** | **`65.944`** | **M12 `EB_512` UnitFlag + R57f FC1 零排水预载 + R58b2 B3 PeerHBM + M57a 4 MiB 流式 Base64 JSON** |
+
+> \*注：赛事最终榜单成绩为 **`65.944 分`**（对应赛前最终提交 `355606b` / `R59-s1`）。表中 `R59-s1` 的 `≈ 204.34 s` / `13.62 s/图` 按赛事官方评分公式 `Score = 100 - T_15 / 6` 折算（前 6 轮官方日志均与该公式精确吻合，误差 `0.000000`）；开发机 16/16 张 4K 输出与 `R57-final`（官方 `CLIPScore = 0.389882`）逐位一致（`PSNR = inf`）。
+
+### 快速启动
+
+在赛事参考镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 中执行（默认单卡双 die TP2，监听 `0.0.0.0:8000`）：
+
+```bash
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+```
+
+### 核心优化概览
+
+项目通过 vLLM 插件机制零侵入挂载（`plugin/`），涵盖 **5 个自动冷编译的 AscendC/CATLASS NPU 扩展**与 **1 个主机 C/流式后处理管线**：
+
+1. **纯 BF16 Strassen-Winograd 稠密投影与零排水预载**（`plugin/m9_fc1.cpp`、`plugin/r24_qkv.cpp`、`plugin/preload_next_layout.hpp`）：针对 DiT 50 层 QKV 与 FC1+SwiGLU 实现一阶纯 BF16 + FP32 累加 Strassen-Winograd GEMM，权重象限重排可逐位（0 ULP）还原；引入四槽工作区、逐图原生尾行边界裁剪以及跨乘积/跨 tile/跨 band 下一块 `A` 布局预载，消除排水空泡与尾部权重重读。
+2. **多文档稠密 FlashAttention 与硬件流水同步**（`plugin/m12_fa.cpp`、`plugin/qk_matmul_m12.hpp`、`plugin/pv_matmul_m12c.hpp`）：支持 B=2/3 多图单次发射稠密注意力，QK 与 PV 矩阵乘均启用 `ENABLE_UNIT_FLAG` 硬件同步，核内清零填充区并保证请求严格隔离。
+3. **跨 die Peer-HBM SIO 归约、AIC-Only 投影与块链融合**（`plugin/ascendc_ops.cpp`、`plugin/tp_overlap.py`、`plugin/block_chain.py`）：OUT/FC2 投影走纯 AIC CATLASS GEMM，按设备可用 AIV（40/48）自适应分块并通过侧流 `Peer-HBM` SIO 归约与计算重叠，融合双端求和、门控残差、FP32 RMSNorm、AdaLN 调制及下层 Strassen 预处理。
+4. **全链路 AscendC 4K ViT-VAE 与精确 HWC RGB 拼图融合**（`plugin/vae_fused_gemm.cpp`、`plugin/vae_w1_swiglu.cpp`、`plugin/vae_fa261.cpp`、`plugin/vae_ops.cpp`）：融合 QKV+Norm+RoPE+Pack、H3VaeFA261、W1+SwiGLU（四槽预载）、OUT/W2+残差缩放及 32 块 NPUGraph；`H3VaeStitchRgb` 在 FP32 严格保留先纵后横的 21×21 重叠拼接顺序并直接写出 HWC `uint8` RGB。
+5. **全零输入分桶 NPUGraph 与自适应资源编排**（`plugin/text_fusion.py`、`plugin/nfs_prefetch.py`、`launch.py`）：Qwen3-VL 双 die 文本编码器实现 Peer-HBM AllReduce 与全零输入分桶图捕获（B=3 128–512、B=1 128–256）；启动器支持 NFS 滑动窗口预读及按有效 cgroup CPU 配额自适应并行冷构建扩展。
+6. **无损 4K 极速后处理与 4 MiB 流式 Base64 JSON 响应**（`plugin/direct_png.py`、`plugin/pack_rgb.c`、`plugin/fast_json.py`、`plugin/shm_ring.py`）：采用 C/NEON RGB 打包、无压缩 Stored-PNG、共享内存环形槽与 4 MiB 分片流式 Base64 JSON 帧组装，避免 67 MiB 级 Base64 字符串解码与整包 JSON 重扫拷贝。
+
+### 开源社区贡献（Upstream PRs）
+
+本项目将具有通用价值的工程与算子优化整理回馈至上游开源社区：
+
+| 开源仓库 | PR / Issue | 贡献内容 |
+| --- | --- | --- |
+| `vllm-project/vllm-omni` | [PR #12447](https://github.com/vllm-project/vllm-omni/pull/12447) | 4 MiB 分片流式预编码 Base64 图像 JSON 响应（避免 `orjson` 整包重扫拷贝，峰值内存分配降低 15.3×） |
+| `sgl-project/sglang` | [PR #58791](https://github.com/sgl-project/sglang/pull/58791) | Diffusion 图像接口 4 MiB 流式 Base64 JSON 响应（`meteorjson` 零拷贝帧组装） |
+| `cann/catlass` | [PR !2319](https://gitcode.com/cann/catlass/merge_requests/2319) · [Issue #1499](https://gitcode.com/cann/catlass/issues/1499) | `BlockMmad<MmadAtlasA2Preload>` 支持显式 `layoutNextA` / `layoutNextB` 跨任务零排水预载 |
+| `Ascend/MindIE-SD` | [PR !1176](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1176) · [Issue #633](https://gitcode.com/Ascend/MindIE-SD/issues/633) | 补充 MiniMax-H3-Image Atlas 800T A3 单卡双 die（TP2）部署与纯 BF16 实测参考 |
+| `Ascend/model-agent` | [PR !10434](https://gitcode.com/Ascend/model-agent/merge_requests/10434) · [Issue #4918](https://gitcode.com/Ascend/model-agent/issues/4918) | 新增 `ascend-dit-a3-pure-bf16-tuning` 昇腾 A3 纯 BF16 DiT 调优方法论 Skill |
+
+### 团队成员
+
+- **GitHub**：[@Onesirme](https://github.com/Onesirme) · [@Ainit-NNTK](https://github.com/Ainit-NNTK) · [@Zenry88](https://github.com/Zenry88) · [@JimmyMa22](https://github.com/JimmyMa22)
+- **AtomGit / GitCode**：[@A_Yang666](https://atomgit.com/A_Yang666) · [@gcw_r58esoFa](https://gitcode.com/gcw_r58esoFa) · [@R_ZenRy](https://gitcode.com/R_ZenRy) · [@m0_63005589](https://atomgit.com/m0_63005589)
+
+---
 
 ## main (R59-s1) 运行配置、环境变量、算子精度与合规声明
 
@@ -137,10 +197,10 @@ R57 的稠密主干矩阵乘保持 100% BF16/FP16 输入与 FP32 累加，保留
 
 ### 官方平台评测记录与合规自查（规则 I.1–I.5、II.1–II.4）
 
-- **官方平台基线复核（`R57-final`，提交 `318958c`）**：
+- **官方平台最终成绩（`R59-s1`，提交 `355606b`）**：最终榜单得分 **`65.944`**（按官方评分公式 `Score = 100 - T_15 / 6` 折算 15 张正式耗时约 **`204.34 s`**、单图约 **`13.62 s`**、吞吐约 **`4.40 张/分钟`**）。`R59-s1` 在 `R57-final` 基础上仅叠加 4 项 `0-bit` 优化；开发机 `1+15` 实测 16/16 张 4K RGB 与 `R57-final`（官方 `CLIPScore = 0.389882`）逐位一致（`PSNR = inf`），8 核端到端耗时由 `162.567 s` 降至 `161.743 s`（`-0.824 s`）。
+- **官方平台明细日志留档（`R57-final`，提交 `318958c`）**：
   - **精度评测（CLIPScore）**：平均 **`0.389882`**（达标门槛 `≥ 0.375`），10 题明细：`anime-0341` `0.356910`、`concept-art-0468` `0.481736`、`paintings-0102` `0.263180`、`photo-0680` `0.378420`、`landscape-0001` `0.377901`、`still-life-0001` `0.394986`、`animals-0001` `0.376701`、`architecture-0001` `0.450734`、`illustration-0001` `0.422514`、`objects-0001` `0.395740`。
   - **性能评测（AI Perf）**：预热 1 张、正式 15 张，正式耗时 **`206.946 s`**（吞吐 `4.348 张/分钟`，平均请求延迟 `63420.31 ms`，P50 `68835.49 ms`，P95 `69103.63 ms`，请求错误 `0`，16 张 `50,339,652 B` 无损 PNG），官方得分 **`65.509`**。
-- **`main (R59-s1)` 对照说明**：`R59-s1` 在 `R57-final` 基础上仅叠加 4 项 `0-bit` 优化；开发机 `1+15` 实测 16/16 张 4K RGB 与 `R57-final` 逐位一致（`PSNR = inf`），8 核端到端耗时由 `162.567 s` 降至 `161.743 s`（`-0.824 s`）。`R59-s1` 最终官方耗时与 CLIPScore 以本次平台评测结果为准。
 - **规则 II.1–II.4 逐项声明**：
   1. **权重格式与布局（II.1）**：仓库不含任何模型权重或离线转换权重；DiT QKV/FC1 象限切分、`FRACTAL_NZ` 及 VAE 98 线性层重排均在启动或首次加载时直接由官方挂载权重在线无损生成，逆变换可逐位（0 ULP）还原官方权重。
   2. **算子与精度（II.2）**：全程保持官方基线 BF16/FP16 输入与 FP32 累加，保留模型原生 FP32 投影；严格零量化（无 INT8/FP8/MXFP8、无权重量化、无动态量化、无算子内部临时量化）；上表已列出所有修改模块及数值路径。
@@ -401,10 +461,10 @@ TP2 默认启用 `H3_FAST_JSON=1`，使用 orjson，仅处理 `POST /v1/images/g
 
 Linux CPU 回归共 21 项通过。双进程 Gloo 测试将 441 个合成 BF16 像素块分别送入官方汇集及拼图路径、分组异步汇集及按行拼图路径。两个进程各自得到的 50,331,648 个数值均与对应参考结果一致。另以小型模块检查 FP16、BF16、FP32 参数打包、地址偏移、前向输出和参数恢复。这些 CPU 测试未执行模型推理，不能据此推断 HCCL 耗时、显存峰值、CLIPScore 或端到端加速比。
 
-| 官方指标 | 条件 | 当前状态 |
+| 官方指标 | 条件 | 最终评测状态 |
 | --- | --- | --- |
-| CLIPScore | 官方 10 题精度评测，门槛 ≥ 0.375 | `R57-final`（`318958c`）实测 **0.389882**（达标）；`R59-s1` 16/16 张 4K RGB 与其逐位一致（`PSNR = inf`），本次 `R59-s1` 以平台复评为准 |
-| AI Perf 端到端耗时 | 官方脚本、1 预热 + 15 正式、平台题库 | `R57-final`（`318958c`）实测 **206.946 s**（`65.509 分`，0 错误）；`R59-s1` 开发机 8 核实测再降 `-0.824 s`，本次 `R59-s1` 以平台复评为准 |
+| CLIPScore | 官方 10 题精度评测，门槛 ≥ 0.375 | `R57-final`（`318958c`）实测 **0.389882**（达标）；最终版 `R59-s1`（`355606b`）16/16 张 4K RGB 与其逐位一致（`PSNR = inf`）并已通过官方精度评测 |
+| AI Perf 端到端耗时 / 得分 | 官方脚本、1 预热 + 15 正式、平台题库 | **`R59-s1`（`355606b`）最终官方得分 `65.944`**（按公式折算约 **`204.34 s`**）；`R57-final`（`318958c`）官方日志实测 **206.946 s**（`65.509 分`，0 错误） |
 
 ### 复现
 
@@ -435,7 +495,7 @@ python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed
 | `plugin/third_party/catlass`、`plugin/third_party/fa3` | 随仓库提供的华为 CATLASS 与 FA3 头文件，保留上游版权和修改声明。许可条款见各文件头（CANN Open Software License Agreement Version 2.0） |
 | `experiments/` | v0.4 至 v0.8 公开样例实验、复现命令及测试状态 |
 
-可选的 `benchmark.output`、Model Agent 调优截图、社区贡献 PR 报告本版未附。
+社区开源 PR 清单见上文「开源社区贡献（Upstream PRs）」一节。
 
 ## 技术参考
 
