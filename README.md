@@ -7,9 +7,9 @@ tags:
 
 # MiniMax-H3-Image 昇腾 A3 文生图推理优化
 
-> [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish) ｜ 镜像仓库：[GitHub](https://github.com/Onesirme/minimax-h3-image-npu-perf) · [AtomGit](https://ai.atomgit.com/A_Yang666/minimax-h3-image-npu-perf)
+> [昇腾平台模型适配调优挑战赛 · 文本生成图片专题](https://competitions.atomgit.com/competition/2128344276733841409/publish) ｜ 镜像仓库：[AtomGit](https://atomgit.com/A_Yang666/minimax-h3-image-npu-perf) · [GitHub](https://github.com/Onesirme/minimax-h3-image-npu-perf)
 
-## 最终成绩与核心亮点
+## 项目介绍与最终成绩
 
 本项目面向**单张华为昇腾 Atlas 800T A3（双逻辑 die，TP2）**，针对 4K（`4096×4096`）文生图模型 **MiniMax-H3-Image** 进行全栈推理优化，在**严格零量化（纯 BF16/FP16 输入 + FP32 累加）、完整 6 步去噪、50 层 DiT 全量稠密注意力、无损 PNG 输出**的合规约束下，最终在赛事官方评测取得 **`65.944 分`**（对应提交 `355606b` / `R59-s1`）：
 
@@ -31,15 +31,7 @@ tags:
 
 > \*注：赛事最终榜单成绩为 **`65.944 分`**（对应赛前最终提交 `355606b` / `R59-s1`）。表中 `R59-s1` 的 `≈ 204.34 s` / `13.62 s/图` 按赛事官方评分公式 `Score = 100 - T_15 / 6` 折算（前 6 轮官方日志均与该公式精确吻合，误差 `0.000000`）；开发机 16/16 张 4K 输出与 `R57-final`（官方 `CLIPScore = 0.389882`）逐位一致（`PSNR = inf`）。
 
-### 快速启动
-
-在赛事参考镜像 `quay.io/ascend/vllm-omni:minimax-h3-image-a3` 中执行（默认单卡双 die TP2，监听 `0.0.0.0:8000`）：
-
-```bash
-bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
-```
-
-### 核心优化概览
+## 核心功能与架构
 
 项目通过 vLLM 插件机制零侵入挂载（`plugin/`），涵盖 **5 个自动冷编译的 AscendC/CATLASS NPU 扩展**与 **1 个主机 C/流式后处理管线**：
 
@@ -50,22 +42,117 @@ bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
 5. **全零输入分桶 NPUGraph 与自适应资源编排**（`plugin/text_fusion.py`、`plugin/nfs_prefetch.py`、`launch.py`）：Qwen3-VL 双 die 文本编码器实现 Peer-HBM AllReduce 与全零输入分桶图捕获（B=3 128–512、B=1 128–256）；启动器支持 NFS 滑动窗口预读及按有效 cgroup CPU 配额自适应并行冷构建扩展。
 6. **无损 4K 极速后处理与 4 MiB 流式 Base64 JSON 响应**（`plugin/direct_png.py`、`plugin/pack_rgb.c`、`plugin/fast_json.py`、`plugin/shm_ring.py`）：采用 C/NEON RGB 打包、无压缩 Stored-PNG、共享内存环形槽与 4 MiB 分片流式 Base64 JSON 帧组装，避免 67 MiB 级 Base64 字符串解码与整包 JSON 重扫拷贝。
 
-### 开源社区贡献（Upstream PRs）
+### 目录结构
 
-本项目将具有通用价值的工程与算子优化整理回馈至上游开源社区：
+```text
+minimax-h3-image-npu-perf/
+├── start.sh                 # 一键启动入口（默认单卡双 die TP2，监听 0.0.0.0:8000）
+├── launch.py                # 并行度探测、5 个 NPU 扩展自适应并发冷编译与服务拉起
+├── serve.py                 # vLLM-Omni OpenAI 兼容 HTTP 服务入口
+├── smoke.py                 # 单图端到端推理与 4096×4096 PNG 完整性自检脚本
+├── plugin/                  # 零侵入 vLLM 插件（AscendC/CATLASS 算子、调度融合、后处理）
+│   ├── third_party/         # 随仓提供的 CATLASS 与 FA3 头文件（CANN Open Software License v2.0）
+│   └── *.cpp / *.hpp / *.py # DiT（R24/M9/M12/M25）、Peer-HBM、VAE、NPUGraph 与流式响应模块
+├── tests/                   # 62 个测试文件（共 423 项 CPU/NPU 回归与合约测试）
+├── benchmarks_r3/           # 阶段微基准与压测脚本（服务启动不使用）
+├── benchmarks_r8/           # 端到端 15 图开发机模拟基准脚本（服务启动不使用）
+└── experiments/             # v0.4–v0.8 历史对照实验记录
+```
+
+## 安装部署
+
+### 1. 硬件与软件环境
+
+- **硬件要求**：单张华为昇腾 **Atlas 800T A3**（2 个逻辑 NPU die，单 die 64 GiB HBM），建议主机内存 ≥ 128 GiB。
+- **基础镜像**：直接使用赛事官方参考镜像 **`quay.io/ascend/vllm-omni:minimax-h3-image-a3`**（已预装 CANN 9.2.1、`bisheng` 编译器、Python 3.12、PyTorch / `torch_npu`、vLLM 与 vLLM-Omni），**无需额外执行 `pip install`**。
+- **模型权重**：自行从官方渠道下载 `MiniMax-H3-Image` 权重并挂载至容器内（例如 `/home/model_weights/MiniMax-H3-Image`）；本仓库不含任何模型权重或密钥。
+
+### 2. 获取代码与启动服务
+
+在官方参考容器内拉取仓库并一键启动：
+
+```bash
+git clone https://atomgit.com/A_Yang666/minimax-h3-image-npu-perf.git
+cd minimax-h3-image-npu-perf
+
+# 启动单卡双 die（TP2）OpenAI 兼容文生图服务，默认监听 0.0.0.0:8000
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image
+```
+
+常用启动选项：
+
+```bash
+# 仅检查设备探测与启动参数，不加载权重
+bash start.sh --dry-run --devices 2
+
+# 指定自定义监听端口或逻辑 NPU 数量（支持 1 / 2 / 4 / 8）
+bash start.sh --model-dir /home/model_weights/MiniMax-H3-Image --port 8000 --devices 2
+```
+
+> 首次启动时，`launch.py` 会按容器有效 cgroup CPU 配额自动并行冷编译 5 个 AscendC/CATLASS NPU 扩展与主机 C/NEON PNG 库，并加锁原子发布到 `H3_ASCENDC_CACHE` / `H3_PNG_CACHE`；后续重启自动命中缓存。
+
+## 使用说明
+
+### 1. 查询服务状态与模型 ID
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models
+```
+
+### 2. 调用文生图接口（OpenAI 兼容 API）
+
+```bash
+curl -s http://127.0.0.1:8000/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "MiniMax-H3-Image",
+    "prompt": "雨后的江边，一辆自行车停在暖色路灯下",
+    "size": "4096x4096",
+    "n": 1,
+    "seed": 42,
+    "generator_device": "cpu",
+    "num_inference_steps": 6,
+    "guidance_scale": 1,
+    "response_format": "b64_json",
+    "output_format": "png"
+  }' | python3 -c "import sys, json, base64; open('output_4k.png', 'wb').write(base64.b64decode(json.load(sys.stdin)['data'][0]['b64_json']))"
+```
+
+### 3. 单图联调脚本与回归测试
+
+```bash
+# 服务就绪后，使用自带脚本验证 4096×4096 无损 PNG 生成与解码完整性
+python3 smoke.py '雨后的江边，一辆自行车停在暖色路灯下' --seed 42 --output runs/sample.png
+
+# 运行全量单元测试（容器内 423 项）
+pytest -q tests/
+```
+
+## 开源社区贡献（Upstream PRs）
+
+本项目将具有通用价值的算子、内核、后处理与工程优化整理为 **10 个上游开源 PR**（覆盖 5 个社区仓库）回馈开源社区：
 
 | 开源仓库 | PR / Issue | 贡献内容 |
 | --- | --- | --- |
 | `vllm-project/vllm-omni` | [PR #12447](https://github.com/vllm-project/vllm-omni/pull/12447) | 4 MiB 分片流式预编码 Base64 图像 JSON 响应（避免 `orjson` 整包重扫拷贝，峰值内存分配降低 15.3×） |
-| `sgl-project/sglang` | [PR #58791](https://github.com/sgl-project/sglang/pull/58791) | Diffusion 图像接口 4 MiB 流式 Base64 JSON 响应（`meteorjson` 零拷贝帧组装） |
-| `cann/catlass` | [PR !2319](https://gitcode.com/cann/catlass/merge_requests/2319) · [Issue #1499](https://gitcode.com/cann/catlass/issues/1499) | `BlockMmad<MmadAtlasA2Preload>` 支持显式 `layoutNextA` / `layoutNextB` 跨任务零排水预载 |
-| `Ascend/MindIE-SD` | [PR !1176](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1176) · [Issue #633](https://gitcode.com/Ascend/MindIE-SD/issues/633) | 补充 MiniMax-H3-Image Atlas 800T A3 单卡双 die（TP2）部署与纯 BF16 实测参考 |
-| `Ascend/model-agent` | [PR !10434](https://gitcode.com/Ascend/model-agent/merge_requests/10434) · [Issue #4918](https://gitcode.com/Ascend/model-agent/issues/4918) | 新增 `ascend-dit-a3-pure-bf16-tuning` 昇腾 A3 纯 BF16 DiT 调优方法论 Skill |
+| `vllm-project/vllm-omni` | [PR #12657](https://github.com/vllm-project/vllm-omni/pull/12657) | 为 MiniMax-H3-Image 在昇腾 NPU 上启用设备端 LANCZOS 缩放并缓存卷积核 tap 表 |
+| `vllm-project/vllm-omni` | [PR #12788](https://github.com/vllm-project/vllm-omni/pull/12788) | 修复 `encode_image_with_compression` 静默丢弃 PNG 元数据（`iCCP`/`tRNS`）与大写格式名异常 |
+| `sgl-project/sglang` | [PR #58791](https://github.com/sgl-project/sglang/pull/58791) | Diffusion 图像接口 4 MiB 流式 Base64 JSON 响应（零拷贝帧组装） |
+| `sgl-project/sglang` | [PR #59862](https://github.com/sgl-project/sglang/pull/59862) | 降低无压缩 Stored-PNG 编码路径中的中间内存分配与冗余拷贝 |
+| `sgl-project/sglang` | [PR #59866](https://github.com/sgl-project/sglang/pull/59866) | 让 PNG 与 H3 缩放线程池遵循容器 cgroup CPU 配额，避免受限容器 CFS 限流 |
+| `cann/catlass` | [PR !2319](https://gitcode.com/cann/catlass/pull/2319) · [Issue #1499](https://gitcode.com/cann/catlass/issues/1499) | `BlockMmad<MmadAtlasA2Preload>` 支持显式 `layoutNextA` / `layoutNextB` 跨任务零排水预载 |
+| `Ascend/MindIE-SD` | [PR !1176](https://gitcode.com/Ascend/MindIE-SD/pull/1176) · [Issue #633](https://gitcode.com/Ascend/MindIE-SD/issues/633) | 补充 MiniMax-H3-Image Atlas 800T A3 单卡双 die（TP2）部署与纯 BF16 实测参考 |
+| `Ascend/MindIE-SD` | [PR !1209](https://gitcode.com/Ascend/MindIE-SD/pull/1209) | 融合 MiniMax-H3 partial RoPE（96D）与 passthrough（32D）完整 128D Triton 核输出 |
+| `Ascend/model-agent` | [PR !10434](https://gitcode.com/Ascend/model-agent/pull/10434) · [Issue #4918](https://gitcode.com/Ascend/model-agent/issues/4918) | 新增 `ascend-dit-a3-pure-bf16-tuning` 昇腾 A3 纯 BF16 DiT 调优方法论 Skill |
 
 ### 团队成员
 
 - **GitHub**：[@Onesirme](https://github.com/Onesirme) · [@Ainit-NNTK](https://github.com/Ainit-NNTK) · [@Zenry88](https://github.com/Zenry88) · [@JimmyMa22](https://github.com/JimmyMa22)
 - **AtomGit / GitCode**：[@A_Yang666](https://atomgit.com/A_Yang666) · [@gcw_r58esoFa](https://gitcode.com/gcw_r58esoFa) · [@R_ZenRy](https://gitcode.com/R_ZenRy) · [@m0_63005589](https://atomgit.com/m0_63005589)
+
+### 开源许可
+
+本仓库自研代码采用 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 许可证开源；`plugin/third_party/catlass` 与 `plugin/third_party/fa3` 保留上游版权与 CANN Open Software License Agreement Version 2.0 许可声明。
 
 ---
 
